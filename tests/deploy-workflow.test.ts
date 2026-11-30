@@ -167,6 +167,11 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
                 if .id == $unhealthy then .checks[0].status = "critical" else . end else . end)
             ' "$RUNNER_TEMP/machines.json" > "$RUNNER_TEMP/next.json"
             mv "$RUNNER_TEMP/next.json" "$RUNNER_TEMP/machines.json"
+            if [[ "\${TEST_DELAYED_WEB_FAILURE:-0}" == "1" && "$3" == "a2" ]]; then
+              jq 'map(if .id == "a1" then .checks[0].status = "critical" else . end)' \
+                "$RUNNER_TEMP/machines.json" > "$RUNNER_TEMP/next.json"
+              mv "$RUNNER_TEMP/next.json" "$RUNNER_TEMP/machines.json"
+            fi
             if [[ -f "$RUNNER_TEMP/after-update-machines.json" ]]; then
               cp "$RUNNER_TEMP/after-update-machines.json" "$RUNNER_TEMP/status-machines.json"
             else
@@ -280,7 +285,8 @@ describe("managed deployment contract", () => {
     }
     expect(assignments).toBe(30);
     expect(recoveredPrefixes).toBe(150);
-  }, 120_000);
+    // Each restored prefix now reads fresh health before selecting its next member.
+  }, 240_000);
 
   test("peer deployment accepts the unchanged partial feedback-secret deployment after phase one", () => {
     const partialSecrets = [...secretMetadata, { ...stagedFeedback, status: "Partial" }];
@@ -359,7 +365,7 @@ describe("managed deployment contract", () => {
       expect(failed.machines.find((machine: ReturnType<typeof fleet>[number]) =>
         machine.id === updateOrder[boundary - 1])?.release).toBe(targetSha);
     }
-  });
+  }, 15_000);
 
   test("supplied immutable runtime can differ from the workflow SHA; a build cannot", () => {
     const supplied = runStep("admission", fleet(), fleet(), secretMetadata, undefined,
@@ -1274,15 +1280,33 @@ describe("managed deployment contract", () => {
     expect(rejected.updates).toBe("");
   });
 
-  test("does not replace a healthy machine without a healthy same-group peer", () => {
+  test("restores the unhealthy same-group peer before replacing a healthy machine", () => {
     const machines = fleet();
     machines[0]!.image_ref.digest = `sha256:${"c".repeat(64)}`;
     machines[0]!.config.image = `registry.fly.io/postil-web@${machines[0]!.image_ref.digest}`;
     machines[0]!.release = targetSha;
     machines[1]!.state = "stopped";
     const result = runStep("rollback", machines);
-    expect(result.code).not.toBe(0);
-    expect(result.updates).toBe("");
+    expect(result.code, result.error).toBe(0);
+    expect(result.updates.trim().split("\n")).toEqual(["a1", "a0"].map(id =>
+      `machine update ${id} --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`));
+    expect(result.machines).toEqual(fleet());
+  });
+
+  test("reselects an unhealthy replica when a peer fails during recovery", () => {
+    const machines = fleet();
+    for (const machine of machines.filter(machine => ["a0", "a1", "a2"].includes(machine.id))) {
+      machine.image_ref.digest = targetImage.split("@")[1]!;
+      machine.config.image = targetImage;
+      machine.release = targetSha;
+    }
+    machines[2]!.checks[0]!.status = "critical";
+    const result = runStep("rollback", machines, fleet(), stagedSecrets, undefined,
+      machines, undefined, { TEST_DELAYED_WEB_FAILURE: "1" });
+    expect(result.code, result.error).toBe(0);
+    expect(result.updates.trim().split("\n")).toEqual(["a2", "a1", "a0"].map(id =>
+      `machine update ${id} --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`));
+    expect(result.machines).toEqual(fleet());
   });
 
   test("refuses an unavailable runtime identity on a healthy machine", () => {
