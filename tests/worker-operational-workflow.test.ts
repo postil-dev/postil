@@ -480,6 +480,32 @@ describeDb("operational recovery through the worker and CLI", () => {
     }, 30_000);
   }
 
+  test("archive database lock cannot prevent review job finalization", async () => {
+    const prNumber = 80;
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0,
+      fetch: () => Response.json({ choices: [{ message: { content: "complete" } }] }) });
+    const github = configureWorkflow(prNumber, upstream.port!);
+    const q = fixture.pool;
+    const jobId = await enqueueJob(q, "review", workflowPayload(prNumber));
+    const locker = await q.connect();
+    try {
+      await locker.query("BEGIN");
+      await locker.query("LOCK TABLE diagnostic_archive_consents IN ACCESS EXCLUSIVE MODE");
+      const claimed = await claimJob(q, "archive-lock-worker", ["review"]);
+      expect(claimed?.id).toBe(jobId);
+      const startedAt = Date.now();
+      await runClaimedJob(claimed!, "archive-lock-worker");
+      expect(Date.now() - startedAt).toBeLessThan(5000);
+      expect((await q.query("SELECT status FROM jobs WHERE id=$1", [jobId])).rows[0].status).toBe("done");
+      expect(github.events.some((event) => event.type === "check-completed" && event.conclusion === "success")).toBe(true);
+    } finally {
+      await locker.query("COMMIT");
+      locker.release();
+      github.stop();
+      upstream.stop(true);
+    }
+  }, 30_000);
+
   function configureWorkflow(prNumber: number, upstreamPort: number) {
     const github = createLocalGitHubServer({
       repoPath: directory, repoFullName: "workflow/repo", prNumber, diffText: "", headSha, baseSha,

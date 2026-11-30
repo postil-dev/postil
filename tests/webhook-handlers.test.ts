@@ -2761,6 +2761,27 @@ describeDb("webhook handler behaviour", () => {
     expect(state.rows).toEqual([{ gate_failing: true, approval_count: 0 }]);
   });
 
+  test("acknowledges feedback while the archive consent table is locked", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    await seedPublishedFinding(repoId);
+    expect(await enableDiagnosticConsent("octo", 999, pool)).toBe(true);
+    const locker = await pool.connect();
+    try {
+      await locker.query("BEGIN");
+      await locker.query("LOCK TABLE diagnostic_archive_consents IN ACCESS EXCLUSIVE MODE");
+      const startedAt = Date.now();
+      expect((await feedbackReply("archive-lock-feedback", 9199, "This finding is wrong.")).status).toBe(200);
+      expect(Date.now() - startedAt).toBeLessThan(1200);
+      expect((await pool.query("SELECT count(*)::int AS count FROM finding_feedback")).rows[0].count).toBe(1);
+    } finally {
+      await locker.query("COMMIT");
+      locker.release();
+    }
+    await Bun.sleep(100);
+  });
+
   test("keeps operational-sentinel feedback separate from gate decisions", async () => {
     const orgId = await seedOrg();
     const inst = await seedInstallation(orgId, 710);
