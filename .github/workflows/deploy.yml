@@ -991,8 +991,14 @@ jobs:
             fi
             verify_source_secrets
             # Each update retains the machine configuration and attached volume.
+            # Supplying the verified config keeps immutable image identities out
+            # of flyctl's tag-resolution path.
+            umask 077
+            source_config="${RUNNER_TEMP}/postil-restore-config.json"
+            jq --arg image "${SOURCE_IMAGE}" '.config | .image = $image' \
+              "${RUNNER_TEMP}/postil-before-update.json" > "${source_config}"
             if ! flyctl machine update "${id}" --app postil-web \
-              --image "${SOURCE_IMAGE}" --wait-timeout 120 --yes >/dev/null 2>&1; then
+              --machine-config "${source_config}" --wait-timeout 120 --yes >/dev/null 2>&1; then
               echo "::error::A captured machine could not return to the source image."
               exit 1
             fi

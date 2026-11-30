@@ -148,6 +148,16 @@ describe("worker startup environment validation", () => {
       managedMachine("monitor"),
     ];
     expect(verifyManagedFleet(root, validFleet).exitCode).toBe(0);
+    const equivalentReferences = structuredClone(validFleet);
+    equivalentReferences[0]!.config.image =
+      `registry.fly.io/postil-web@${equivalentReferences[0]!.image_ref.digest}`;
+    expect(verifyManagedFleet(root, equivalentReferences).exitCode).toBe(0);
+    const differentResolvedImage = structuredClone(validFleet);
+    differentResolvedImage[0]!.image_ref.digest = `sha256:${"b".repeat(64)}`;
+    expect(verifyManagedFleet(root, differentResolvedImage).exitCode).not.toBe(0);
+    const unresolvedImage = structuredClone(validFleet);
+    unresolvedImage[0]!.image_ref.digest = "";
+    expect(verifyManagedFleet(root, unresolvedImage).exitCode).not.toBe(0);
     expect(
       verifyManagedFleet(root, [...validFleet, managedMachine("worker", "0", "1")])
         .exitCode,
@@ -243,6 +253,11 @@ function managedMachine(
 ) {
   return {
     state,
+    image_ref: {
+      registry: "registry.fly.io",
+      repository: "postil-web",
+      digest: `sha256:${(image.endsWith(":other") ? "b" : "a").repeat(64)}`,
+    },
     config: {
       image,
       metadata: {

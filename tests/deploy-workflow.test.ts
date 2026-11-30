@@ -160,10 +160,18 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
             jq -er --arg id "$3" '.[] | select(.id == $id and .state != "stopped") | .release' "$RUNNER_TEMP/machines.json" ;;
           "machine status") echo 'Error: unknown flag: --json' >&2; return 64 ;;
           "machine update")
-            printf '%s\\n' "$*" >> "$RUNNER_TEMP/updates"
+            if [[ "\${TEST_REJECT_IMAGE_RESOLUTION:-0}" == "1" && "$*" == *"--image "* ]]; then return 1; fi
+            local restore_config="" previous="" argument
+            for argument in "$@"; do
+              if [[ "$previous" == "--machine-config" ]]; then restore_config="$argument"; fi
+              previous="$argument"
+            done
+            [[ -n "$restore_config" && -f "$restore_config" ]] || return 96
+            jq -e --arg image "$SOURCE_IMAGE" '.image == $image' "$restore_config" >/dev/null || return 96
+            printf 'machine update %s --app postil-web --machine-config [private] --wait-timeout 120 --yes\\n' "$3" >> "$RUNNER_TEMP/updates"
             if [[ "\${TEST_FAIL_UPDATE_ID:-}" == "$3" ]]; then return 1; fi
-            jq --arg id "$3" --arg image "$SOURCE_IMAGE" --arg sha "$SOURCE_RELEASE_SHA" --arg unhealthy "\${TEST_LEAVE_UNHEALTHY_ID:-}" '
-              map(if .id == $id then .config.image = $image | .image_ref.digest = ($image | split("@")[1]) | .release = $sha | .state = "started" | .host_status = "ok" | (.checks[]?.status) = "passing" |
+            jq --slurpfile config "$restore_config" --arg id "$3" --arg image "$SOURCE_IMAGE" --arg sha "$SOURCE_RELEASE_SHA" --arg unhealthy "\${TEST_LEAVE_UNHEALTHY_ID:-}" '
+              map(if .id == $id then .config = $config[0] | .image_ref.digest = ($image | split("@")[1]) | .release = $sha | .state = "started" | .host_status = "ok" | (.checks[]?.status) = "passing" |
                 if .id == $unhealthy then .checks[0].status = "critical" else . end else . end)
             ' "$RUNNER_TEMP/machines.json" > "$RUNNER_TEMP/next.json"
             mv "$RUNNER_TEMP/next.json" "$RUNNER_TEMP/machines.json"
@@ -287,6 +295,14 @@ describe("managed deployment contract", () => {
     expect(recoveredPrefixes).toBe(150);
     // Each restored prefix now reads fresh health before selecting its next member.
   }, 240_000);
+
+  test("rollback restores immutable images without the image resolution path", () => {
+    const result = runStep("rollback", mixedFleet(), fleet(), undefined,
+      undefined, undefined, undefined, { TEST_REJECT_IMAGE_RESOLUTION: "1" });
+    expect(result.code, result.error).toBe(0);
+    expect(result.machines.every((machine: ReturnType<typeof fleet>[number]) =>
+      machine.image_ref.digest === digest)).toBe(true);
+  });
 
   test("peer deployment accepts the unchanged partial feedback-secret deployment after phase one", () => {
     const partialSecrets = [...secretMetadata, { ...stagedFeedback, status: "Partial" }];
@@ -1179,7 +1195,7 @@ describe("managed deployment contract", () => {
     }
     const result = runStep("rollback", machines, snapshot);
     expect(result.code, result.error).toBe(0);
-    expect(result.updates.trim()).toBe(`machine update a1 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`);
+    expect(result.updates.trim()).toBe(`machine update a1 --app postil-web --machine-config [private] --wait-timeout 120 --yes`);
     expect(result.machines[1].release).toBe(sourceSha);
     expect(result.machines[1].image_ref.digest).toBe(digest);
     expect(result.machines[1].config.metadata).toEqual(machines[1]!.config.metadata);
@@ -1218,7 +1234,7 @@ describe("managed deployment contract", () => {
     machines[1]!.release = targetSha;
     const result = runStep("rollback", machines);
     expect(result.code, result.error).toBe(0);
-    expect(result.updates.trim()).toBe(`machine update a1 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`);
+    expect(result.updates.trim()).toBe(`machine update a1 --app postil-web --machine-config [private] --wait-timeout 120 --yes`);
     expect(result.machines).toEqual(fleet());
     const taggedSource = fleet();
     for (const machine of taggedSource) machine.config.image = "registry.fly.io/postil-web:source";
@@ -1236,7 +1252,7 @@ describe("managed deployment contract", () => {
     stoppedSource[1]!.state = "stopped";
     const sourceResult = runStep("rollback", stoppedSource);
     expect(sourceResult.code, sourceResult.error).toBe(0);
-    expect(sourceResult.updates.trim()).toBe(`machine update a1 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`);
+    expect(sourceResult.updates.trim()).toBe(`machine update a1 --app postil-web --machine-config [private] --wait-timeout 120 --yes`);
     expect(sourceResult.machines).toEqual(fleet());
 
     const stoppedTarget = fleet();
@@ -1246,7 +1262,7 @@ describe("managed deployment contract", () => {
     stoppedTarget[1]!.release = targetSha;
     const targetResult = runStep("rollback", stoppedTarget);
     expect(targetResult.code, targetResult.error).toBe(0);
-    expect(targetResult.updates.trim()).toBe(`machine update a1 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`);
+    expect(targetResult.updates.trim()).toBe(`machine update a1 --app postil-web --machine-config [private] --wait-timeout 120 --yes`);
     expect(targetResult.machines).toEqual(fleet());
   });
 
@@ -1261,7 +1277,7 @@ describe("managed deployment contract", () => {
     const result = runStep("rollback", machines);
     expect(result.code, result.error).toBe(0);
     expect(result.updates.trim().split("\n")).toEqual(["a0", "a1", "a2", "a4"].map(id =>
-      `machine update ${id} --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`));
+      `machine update ${id} --app postil-web --machine-config [private] --wait-timeout 120 --yes`));
     expect(result.machines).toEqual(fleet());
 
     for (const environment of [{ TEST_FAIL_UPDATE_ID: "a0" }, { TEST_LEAVE_UNHEALTHY_ID: "a0" }] as Record<string, string>[]) {
@@ -1269,7 +1285,7 @@ describe("managed deployment contract", () => {
         structuredClone(machines), undefined, environment);
       expect(failed.code).not.toBe(0);
       expect(failed.updates.trim().split("\n")).toEqual([
-        `machine update a0 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`,
+        `machine update a0 --app postil-web --machine-config [private] --wait-timeout 120 --yes`,
       ]);
     }
 
@@ -1289,7 +1305,7 @@ describe("managed deployment contract", () => {
     const result = runStep("rollback", machines);
     expect(result.code, result.error).toBe(0);
     expect(result.updates.trim().split("\n")).toEqual(["a1", "a0"].map(id =>
-      `machine update ${id} --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`));
+      `machine update ${id} --app postil-web --machine-config [private] --wait-timeout 120 --yes`));
     expect(result.machines).toEqual(fleet());
   });
 
@@ -1305,7 +1321,7 @@ describe("managed deployment contract", () => {
       machines, undefined, { TEST_DELAYED_WEB_FAILURE: "1" });
     expect(result.code, result.error).toBe(0);
     expect(result.updates.trim().split("\n")).toEqual(["a2", "a1", "a0"].map(id =>
-      `machine update ${id} --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`));
+      `machine update ${id} --app postil-web --machine-config [private] --wait-timeout 120 --yes`));
     expect(result.machines).toEqual(fleet());
   });
 
