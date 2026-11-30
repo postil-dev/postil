@@ -907,13 +907,27 @@ jobs:
             echo "::error::Rollback requires the captured machine identities and original source configuration."
             exit 1
           fi
-          mapfile -t machine_ids < <(jq -r 'sort_by(.config.metadata.fly_process_group)[] | .id' "${RUNNER_TEMP}/postil-source-machines.json")
+          select_recovery_machine() {
+            jq -r --arg image "${SOURCE_IMAGE}" '
+              def healthy: .state == "started" and .host_status == "ok" and
+                all(.checks[]?; .status == "passing");
+              map(select((healthy | not) or
+                (.image_ref.registry + "/" + .image_ref.repository + "@" + .image_ref.digest) != $image)) |
+              sort_by([(if healthy then 1 else 0 end), .config.metadata.fly_process_group, .id]) |
+              .[0].id // empty
+            '
+          }
           umask 077
-          for id in "${machine_ids[@]}"; do
-            read_deploy_machines rollback | jq -ce --arg id "${id}" '
+          # Health can change during restoration. Select from each fresh read,
+          # restoring unhealthy members before restarting any healthy peer.
+          for ((attempt = 0; attempt < 15; attempt++)); do
+            current_machines=$(read_deploy_machines rollback)
+            id=$(select_recovery_machine <<<"${current_machines}")
+            [[ -n "${id}" ]] || break
+            jq -ce --arg id "${id}" '
               [.[] | select(.id == $id)] |
               if length == 1 then .[0] else error("captured machine identity is not unique") end
-            ' > "${RUNNER_TEMP}/postil-before-update.json"
+            ' <<<"${current_machines}" > "${RUNNER_TEMP}/postil-before-update.json"
             if ! jq -e --slurpfile source "${RUNNER_TEMP}/postil-source-machines.json" --arg id "${id}" '
               def runtime_config: .config | del(.image,
                 .metadata.fly_release_id, .metadata.fly_release_version, .metadata.fly_flyctl_version,
@@ -947,6 +961,9 @@ jobs:
               exit 1
             fi
             current_machines=$(read_deploy_machines rollback)
+            # Reconsider delayed failures observed during the runtime probe.
+            next_id=$(select_recovery_machine <<<"${current_machines}")
+            [[ "${next_id}" == "${id}" ]] || continue
             if ! jq -e --slurpfile source "${RUNNER_TEMP}/postil-source-machines.json" --arg id "${id}" '
               def runtime_config: .config | del(.image,
                 .metadata.fly_release_id, .metadata.fly_release_version, .metadata.fly_flyctl_version,
@@ -974,8 +991,14 @@ jobs:
             fi
             verify_source_secrets
             # Each update retains the machine configuration and attached volume.
+            # Supplying the verified config keeps immutable image identities out
+            # of flyctl's tag-resolution path.
+            umask 077
+            source_config="${RUNNER_TEMP}/postil-restore-config.json"
+            jq --arg image "${SOURCE_IMAGE}" '.config | .image = $image' \
+              "${RUNNER_TEMP}/postil-before-update.json" > "${source_config}"
             if ! flyctl machine update "${id}" --app postil-web \
-              --image "${SOURCE_IMAGE}" --wait-timeout 120 --yes >/dev/null 2>&1; then
+              --machine-config "${source_config}" --wait-timeout 120 --yes >/dev/null 2>&1; then
               echo "::error::A captured machine could not return to the source image."
               exit 1
             fi

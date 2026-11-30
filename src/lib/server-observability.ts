@@ -666,6 +666,7 @@ function sanitizePostHogFrame(frame: Record<string, unknown>): Record<string, un
   return {
     platform: "node:javascript",
     filename: match[1],
+    function: "?",
     lineno: Number(match[2]),
     colno: Number(match[3]),
     in_app: true,
