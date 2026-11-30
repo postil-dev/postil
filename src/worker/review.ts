@@ -17,6 +17,7 @@ import {
   providerModeMatchesRepositoryAccess,
 } from "@/lib/private-repository-entitlement";
 import { getSealingKey, unseal } from "@/lib/crypto/seal";
+import { captureDiagnosticBestEffort, diagnosticGeneration } from "@/lib/diagnostic-archive";
 import { getDb, getPool, schema, type Database } from "@/lib/db";
 import {
   hostedInferenceAvailable,
@@ -1382,6 +1383,15 @@ export async function runReviewJob(
   let gateEnabled = false;
   let cliVersion = "unavailable";
   let largeReviewProxy: LargeReviewProviderProxy | undefined;
+  const diagnosticEpoch = installation.orgId == null
+    ? null : await diagnosticGeneration(installation.orgId).catch(() => null);
+  const capture = (kind: Parameters<typeof captureDiagnosticBestEffort>[1],
+    sequence: string, content: unknown) => {
+    if (diagnosticEpoch == null || installation.orgId == null) return;
+    void captureDiagnosticBestEffort({ organizationId: installation.orgId,
+      githubRepositoryId: payload.githubRepoId, reviewId, reviewPublicId: publicId,
+      generation: diagnosticEpoch }, kind, sequence, content);
+  };
   const leaseAbortController = new AbortController();
   const reviewSignal = signal
     ? AbortSignal.any([signal, leaseAbortController.signal])
@@ -1760,6 +1770,9 @@ export async function runReviewJob(
       throw new Error("POSTIL_PROVIDER_ADDRESS_FAMILY must be auto or ipv4");
     }
     const activeLargeReviewProxy = await startLargeReviewProviderProxy({
+      captureDiagnostic: (kind, sequence, content) => {
+        capture(kind, `${reviewId}:${sequence}`, redactSecrets(JSON.stringify(content), sensitiveValues));
+      },
       upstreamApiBase: llm.apiBase,
       apiFormat: llm.apiFormat,
       additionalAuthHeader: llm.apiAuthHeader,
@@ -1813,12 +1826,18 @@ export async function runReviewJob(
       throw new TerminalReviewError(PUBLICATION_INELIGIBLE_MESSAGE);
     }
     reviewLog.line("postil CLI spawned");
+    capture("review_input", `${reviewId}:input`, { headSha: payload.headSha, baseSha: payload.baseSha,
+        feedback: payload.reviewFeedback ?? null, configurationSha256 });
     cliStarted = true;
     const result = await runCli(args, cliEnv, workDir, {
       onStderrLine: (line) => reviewLog.line(`[stderr] ${line}`),
       signal: reviewSignal,
       preserveOutputOnInterrupt: true,
     });
+    capture("review_outcome", `${reviewId}:cli`, { exitCode: result.exitCode,
+        stdout: redactSecrets(result.stdout, sensitiveValues),
+        stderr: redactSecrets(result.stderr, sensitiveValues),
+        timedOut: result.timedOut, interrupted: result.interrupted });
     reviewLog.line(
       `postil CLI exited with code ${result.exitCode}${result.timedOut ? " after timeout" : ""}${result.interrupted ? " during worker interruption" : ""}`,
     );
@@ -2212,6 +2231,8 @@ export async function runReviewJob(
       : undefined;
     const message = redactSecrets(err, sensitiveValues);
     reviewLog.line(`review failed: ${message}`);
+    capture("provider_error", `${reviewId}:worker-failure`, { message,
+        envelope: failedAttemptEnvelope ?? null });
     const failedRows = await db.transaction(async (tx) => {
       const rows = await failHostedReviewAttempt(tx, {
         reviewId,

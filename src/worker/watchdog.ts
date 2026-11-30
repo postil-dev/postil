@@ -1,6 +1,7 @@
 import { and, eq, lt, sql } from "drizzle-orm";
 
 import { getDb, getPool, schema, type Database } from "@/lib/db";
+import { expireDiagnostics } from "@/lib/diagnostic-archive";
 import { scheduleCustomerNotificationEmailJobs } from "@/lib/customer-notification-email";
 import { pruneExpiredCustomerNotifications } from "@/lib/customer-notifications";
 import { checkRunExternalId } from "@/lib/github/checks";
@@ -315,6 +316,9 @@ export async function watchdogPass(
     findingFeedbackDigestPeriodEnd(now),
   );
   await scheduleReviewFeedbackReconciliationJobs(pool, now);
+  await expireDiagnostics(pool).catch(() => {
+    console.error("diagnostic archive expiry failed");
+  });
   if (scheduledFeedbackReconciliations > 0) {
     console.log(`[finding feedback] scheduled=${scheduledFeedbackReconciliations}`);
   }

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { createLocalGitHubServer } from "../scripts/run-review-locally";
 import { calculateUsageCostMicrosForModel } from "@/lib/billing-credits";
+import { enableDiagnosticConsent } from "@/lib/diagnostic-archive";
 import { closeDb, schema } from "@/lib/db";
 import { checkRunExternalId } from "@/lib/github/checks";
 import { claimJob, enqueueJob, enqueueReviewJobOnce } from "@/lib/queue";
@@ -51,9 +52,10 @@ describeDb("operational recovery through the worker and CLI", () => {
     delete process.env.POSTIL_ENDPOINT_AUTH_HEADER;
     delete process.env.POSTIL_ENDPOINT_AUTH_VALUE;
     const q = fixture.pool;
-    orgId = Number((await q.query("INSERT INTO organizations(slug,name) VALUES ('workflow','Workflow') RETURNING id")).rows[0].id);
+    orgId = Number((await q.query("INSERT INTO organizations(slug,name,github_org_id) VALUES ('workflow','Workflow',990003) RETURNING id")).rows[0].id);
     installationId = Number((await q.query("INSERT INTO installations(github_installation_id,account_login,account_type,org_id) VALUES (990001,'workflow','Organization',$1) RETURNING id", [orgId])).rows[0].id);
     repositoryId = Number((await q.query("INSERT INTO repositories(installation_id,github_repo_id,full_name,private,enabled) VALUES ($1,990002,'workflow/repo',false,true) RETURNING id", [installationId])).rows[0].id);
+    expect(await enableDiagnosticConsent("workflow", 990003, q)).toBe(true);
     await q.query("INSERT INTO organization_entitlements(org_id,subscription_mode,status,included_usage_micros,updated_by) VALUES ($1,'hosted','active',10000000,'fixture')", [orgId]);
     await q.query("INSERT INTO org_settings(org_id,gate_enabled,shared_config_enabled) VALUES ($1,true,false)", [orgId]);
     process.env.POSTIL_BIN = join(directory, "postil-fixture");
@@ -163,6 +165,17 @@ describeDb("operational recovery through the worker and CLI", () => {
         const completed = (await q.query("SELECT id,status,envelope,advisory_check_run_id FROM reviews WHERE id=$1", [finalJob.payload.recoveryReviewId])).rows[0];
         expect(completed.status).toBe("completed");
         expect(completed.envelope.findings).toEqual([]);
+        let capturedRows: Array<{ kind: string; review_id: string }> = [];
+        for (let attempt = 0; attempt < 20; attempt++) {
+          capturedRows = (await q.query<{ kind: string; review_id: string }>(
+            "SELECT kind,review_id FROM diagnostic_archive_artifacts WHERE review_id IN ($1,$2)",
+            [failed.id, completed.id])).rows;
+          if (capturedRows.some((row) => row.kind === "provider_response" && String(row.review_id) === String(completed.id)) &&
+              capturedRows.some((row) => row.kind === "provider_error" && String(row.review_id) === String(failed.id))) break;
+          await Bun.sleep(50);
+        }
+        expect(capturedRows.some((row) => row.kind === "provider_response" && String(row.review_id) === String(completed.id))).toBe(true);
+        expect(capturedRows.some((row) => row.kind === "provider_error" && String(row.review_id) === String(failed.id))).toBe(true);
         expect(String(completed.id)).not.toBe(String(failed.id));
         const usage = (await q.query("SELECT review_id,cost_micros::int AS cost_micros,billing_scope FROM usage_events WHERE review_id IN ($1,$2) ORDER BY review_id", [failed.id, completed.id])).rows;
         expect(usage).toEqual([
