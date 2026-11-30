@@ -11,10 +11,10 @@ const TOKEN = "phc_test_project_token_abcdefghijklmnopqrstuvwxyz";
 const NOW = Date.parse("2026-07-13T12:00:00.000Z");
 
 describe("server operational observability", () => {
-  test("sends only a scrubbed exception envelope for hostile errors", async () => {
+  test.each(["web", "worker", "monitor"] as const)("sends only a scrubbed exception envelope for hostile errors (%s)", async (processGroup) => {
     const requests: string[] = [];
     const observability = new ServerObservability({
-      processGroup: "worker",
+      processGroup,
       environment: {
         POSTHOG_ERROR_CAPTURE: "1",
         POSTHOG_PROJECT_TOKEN: TOKEN,
@@ -46,6 +46,17 @@ describe("server operational observability", () => {
     const outbound = requests.join("\n");
     expect(outbound).toContain("job_permanently_failed");
     expect(outbound).toContain("src/worker/review.ts");
+    const events = requests.flatMap((body) => JSON.parse(body).batch);
+    expect(events).toHaveLength(1);
+    const stacktrace = events[0].properties.$exception_list[0].stacktrace;
+    expect(stacktrace.type).toBe("raw");
+    expect(stacktrace.frames).toHaveLength(1);
+    // PostHog's Node frame decoder requires filename and function strings.
+    expect(stacktrace.frames[0]).toMatchObject({
+      platform: "node:javascript",
+      filename: "src/worker/review.ts",
+      function: "?",
+    });
     for (const sentinel of [
       "private@example.test",
       "session-secret",
