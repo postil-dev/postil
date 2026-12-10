@@ -8,7 +8,7 @@ import {
   ensureOperationalIndexes,
   MANAGED_RELEASE_OPERATIONAL_INDEXES,
 } from "../scripts/ensure-operational-indexes";
-import alertKeySnapshot from "../drizzle/meta/0064_snapshot.json";
+import alertKeySnapshot from "../drizzle/meta/0065_snapshot.json";
 
 const TEST_URL = process.env.POSTIL_TEST_DATABASE_URL;
 const describeDb = TEST_URL ? describe : describe.skip;
@@ -17,7 +17,7 @@ describe("iLert canary alert key migration metadata", () => {
   test("records the applied schema as the latest generated snapshot", async () => {
     const previousSnapshot = JSON.parse(
       await readFile(
-        new URL("../drizzle/meta/0063_snapshot.json", import.meta.url),
+        new URL("../drizzle/meta/0064_snapshot.json", import.meta.url),
         "utf8",
       ),
     ) as { id: string };
@@ -74,10 +74,10 @@ describe("iLert canary alert key migration metadata", () => {
       events.checkConstraints.ilert_alert_events_alert_key_check?.value,
     ).toContain('length("ilert_alert_events"."alert_key") BETWEEN 1 AND 512');
     expect(journal.entries.at(-1)).toEqual({
-      idx: 63,
+      idx: 64,
       version: "7",
-      when: 1791572108139,
-      tag: "0064_ilert_canary_alert_key",
+      when: 1796900000000,
+      tag: "0065_ilert_canary_alert_key",
       breakpoints: true,
     });
   });
@@ -135,7 +135,7 @@ describeDb("iLert canary alert key migration", () => {
     await insertAlertEvent(client, PRE_MIGRATION_EVENT_ID);
 
     migrationSource = await readFile(
-      join(migrationsDirectory, "0064_ilert_canary_alert_key.sql"),
+      join(migrationsDirectory, "0065_ilert_canary_alert_key.sql"),
       "utf8",
     );
     await client.query("BEGIN");

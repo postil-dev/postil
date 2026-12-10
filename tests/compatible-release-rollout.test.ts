@@ -5,13 +5,14 @@ import { join } from "node:path";
 import { Client, Pool } from "pg";
 
 import { ensureOperationalIndexes } from "../scripts/ensure-operational-indexes";
-import { checkedInReleaseMigrations, runReleaseMigrations } from "../scripts/run-release-migrations";
+import { checkedInReleaseMigrations, prepareReviewedAdditiveMigration, runReleaseMigrations } from "../scripts/run-release-migrations";
 import {
   COMPATIBLE_MANAGED_RELEASE_BOOTSTRAP_SHAS,
   COMPATIBLE_MANAGED_RELEASE_PROTOCOL,
   HOSTED_INFERENCE_LOCK,
   PRIVATE_REVIEW_AUTHOR_CAPABILITY,
   RELEASE_V1_JOBS_CAPABILITY,
+  applyReviewedDiagnosticArchiveMigration,
   applyReviewedFeedbackControlMigration,
   applyReviewedIlertCanaryAlertKeyMigration,
   applyReviewedMonitoringDeliveryMigration,
@@ -93,8 +94,9 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
   const sourceRelease = COMPATIBLE_MANAGED_RELEASE_BOOTSTRAP_SHAS[0]!;
   const targetRelease = "a".repeat(40);
   const migrations = checkedInReleaseMigrations();
-  const monitoring = migrations.at(-3)!;
-  const feedback = migrations.at(-2)!;
+  const monitoring = migrations.at(-4)!;
+  const feedback = migrations.at(-3)!;
+  const archive = migrations.at(-2)!;
   const alertKey = migrations.at(-1)!;
   let admin: Client;
   let pool: Pool;
@@ -111,7 +113,7 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
     const migration = new Client({ connectionString: url.toString() });
     await migration.connect();
     for (const file of (await readdir(join(import.meta.dir, "..", "drizzle")))
-      .filter((name) => /^\d{4}_.*\.sql$/.test(name) && !/^006[234]_/.test(name))
+      .filter((name) => /^\d{4}_.*\.sql$/.test(name) && !/^006[2345]_/.test(name))
       .sort()) {
       const source = await readFile(join(import.meta.dir, "..", "drizzle", file), "utf8");
       for (const statement of source.split("--> statement-breakpoint")) {
@@ -122,7 +124,7 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
     await migration.query(`CREATE TABLE drizzle.__drizzle_migrations (
       id serial PRIMARY KEY, hash text NOT NULL, created_at bigint
     )`);
-    for (const identity of migrations.slice(0, -3)) {
+    for (const identity of migrations.slice(0, -4)) {
       await migration.query(
         "INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1, $2)",
         [identity.hash, identity.folderMillis],
@@ -167,7 +169,7 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
     await admin?.end();
   }, 30_000);
 
-  test("rolls back each failed step, then applies 0062, 0063, and 0064 once in order", async () => {
+  test("rolls back each failed step, then applies 0062 through 0065 once in order", async () => {
     const commands: string[][] = [];
     // The managed index command runs in process against the upgraded database.
     const release = () => runReleaseMigrations(environment,
@@ -191,13 +193,10 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
     )).rows;
 
     const feedbackSource = await readFile(join(import.meta.dir, "..", "drizzle", "0063_review_feedback_control.sql"), "utf8");
-    await expect(applyReviewedFeedbackControlMigration(pool, sourceRelease, targetRelease,
-      COMPATIBLE_MANAGED_RELEASE_PROTOCOL, migrations.slice(0, -1), feedbackSource))
-      .rejects.toThrow("pending migrations");
     expect(await journal()).toEqual([]);
     const monitoringSource = await readFile(join(import.meta.dir, "..", "drizzle", "0062_monitor_delivery_receipt.sql"), "utf8");
     await expect(applyReviewedMonitoringDeliveryMigration(pool, sourceRelease, targetRelease,
-      COMPATIBLE_MANAGED_RELEASE_PROTOCOL, migrations.slice(0, -2), monitoringSource + "\n"))
+      COMPATIBLE_MANAGED_RELEASE_PROTOCOL, migrations.slice(0, -3), monitoringSource + "\n"))
       .rejects.toThrow("reviewed identity");
     expect(await journal()).toEqual([]);
 
@@ -224,17 +223,29 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
     expect(commands).toEqual([]);
     await pool.query("ALTER TABLE drizzle.__drizzle_migrations DISABLE TRIGGER reject_feedback_journal_insert");
 
-    const alertKeyColumn = async () => (await pool.query(
-      "SELECT column_name FROM information_schema.columns WHERE table_name='ilert_alert_events' AND column_name='alert_key'",
-    )).rows;
-    await pool.query(`CREATE FUNCTION reject_alert_key_journal_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN IF NEW.created_at = ${alertKey.folderMillis} THEN RAISE EXCEPTION 'injected 0064 journal failure'; END IF; RETURN NEW; END $$;
-      CREATE TRIGGER reject_alert_key_journal_insert BEFORE INSERT ON drizzle.__drizzle_migrations
-      FOR EACH ROW EXECUTE FUNCTION reject_alert_key_journal_insert()`);
+    await pool.query(`CREATE FUNCTION reject_archive_journal_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.created_at = ${archive.folderMillis} THEN RAISE EXCEPTION 'injected 0064 journal failure'; END IF; RETURN NEW; END $$;
+      CREATE TRIGGER reject_archive_journal_insert BEFORE INSERT ON drizzle.__drizzle_migrations
+      FOR EACH ROW EXECUTE FUNCTION reject_archive_journal_insert()`);
     await expect(release()).rejects.toThrow("injected 0064 journal failure");
     expect(await journal()).toEqual([
       { created_at: String(monitoring.folderMillis), hash: monitoring.hash },
       { created_at: String(feedback.folderMillis), hash: feedback.hash },
+    ]);
+    await pool.query("ALTER TABLE drizzle.__drizzle_migrations DISABLE TRIGGER reject_archive_journal_insert");
+
+    const alertKeyColumn = async () => (await pool.query(
+      "SELECT column_name FROM information_schema.columns WHERE table_name='ilert_alert_events' AND column_name='alert_key'",
+    )).rows;
+    await pool.query(`CREATE FUNCTION reject_alert_key_journal_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.created_at = ${alertKey.folderMillis} THEN RAISE EXCEPTION 'injected 0065 journal failure'; END IF; RETURN NEW; END $$;
+      CREATE TRIGGER reject_alert_key_journal_insert BEFORE INSERT ON drizzle.__drizzle_migrations
+      FOR EACH ROW EXECUTE FUNCTION reject_alert_key_journal_insert()`);
+    await expect(release()).rejects.toThrow("injected 0065 journal failure");
+    expect(await journal()).toEqual([
+      { created_at: String(monitoring.folderMillis), hash: monitoring.hash },
+      { created_at: String(feedback.folderMillis), hash: feedback.hash },
+      { created_at: String(archive.folderMillis), hash: archive.hash },
     ]);
     expect(await alertKeyColumn()).toEqual([]);
     expect(await alertKeyCheck(pool)).toEqual([]);
@@ -246,6 +257,7 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
     expect(await journal()).toEqual([
       { created_at: String(monitoring.folderMillis), hash: monitoring.hash },
       { created_at: String(feedback.folderMillis), hash: feedback.hash },
+      { created_at: String(archive.folderMillis), hash: archive.hash },
       { created_at: String(alertKey.folderMillis), hash: alertKey.hash },
     ]);
     expect(await alertKeyColumn()).toEqual([{ column_name: "alert_key" }]);
@@ -269,7 +281,7 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
       expect(inserted.rows).toEqual([{ status: "queued" }]);
     });
     await release();
-    expect(await journal()).toHaveLength(3);
+    expect(await journal()).toHaveLength(4);
     expect(await alertKeyCheck(pool)).toEqual(UNVALIDATED_ALERT_KEY_CHECK);
     expect(await canaryIndex()).toEqual(builtIndex);
     expect(commands).toEqual([
@@ -280,9 +292,27 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
     ]);
   }, 30_000);
 
-  test("upgrades directly from 0061 and leaves a rerun unchanged", async () => {
+  test("upgrades 0065 after applied 0064, then leaves a rerun unchanged", async () => {
     const release = () => runReleaseMigrations(cleanEnvironment,
       () => ({ exited: Promise.resolve(0) }), undefined, async () => true);
+    await applyReviewedMonitoringDeliveryMigration(cleanPool, sourceRelease, targetRelease,
+      COMPATIBLE_MANAGED_RELEASE_PROTOCOL, migrations.slice(0, -3),
+      await readFile(join(import.meta.dir, "..", "drizzle", "0062_monitor_delivery_receipt.sql"), "utf8"));
+    await applyReviewedFeedbackControlMigration(cleanPool, sourceRelease, targetRelease,
+      COMPATIBLE_MANAGED_RELEASE_PROTOCOL, migrations.slice(0, -2),
+      await readFile(join(import.meta.dir, "..", "drizzle", "0063_review_feedback_control.sql"), "utf8"));
+    const archiveSource = await readFile(join(import.meta.dir, "..", "drizzle", "0064_scoped_diagnostic_archive.sql"), "utf8");
+    const applyArchive = (sql = archiveSource, identities = migrations.slice(0, -1)) =>
+      applyReviewedDiagnosticArchiveMigration(cleanPool, sourceRelease, targetRelease,
+        COMPATIBLE_MANAGED_RELEASE_PROTOCOL, identities, sql);
+    expect(await prepareReviewedAdditiveMigration(cleanEnvironment, true, cleanPool)).toBe(true);
+    expect((await cleanPool.query("SELECT to_regclass('public.diagnostic_archive_artifacts') AS relation")).rows[0].relation).toBeNull();
+    await expect(applyArchive(archiveSource + "\n")).rejects.toThrow("reviewed identity");
+    await expect(applyArchive(archiveSource, migrations.slice(0, -1).map((identity) =>
+      identity.folderMillis === feedback.folderMillis ? { ...identity, hash: "a".repeat(64) } : identity,
+    ))).rejects.toThrow("feedback control predecessor");
+    await applyArchive();
+    expect((await cleanPool.query("SELECT to_regclass('public.diagnostic_archive_artifacts') AS relation")).rows[0].relation).toBe("diagnostic_archive_artifacts");
     await release();
     const journal = async () => (await cleanPool.query<{ created_at: string; hash: string }>(
       "SELECT created_at::text, hash FROM drizzle.__drizzle_migrations WHERE created_at >= $1 ORDER BY created_at",
@@ -291,6 +321,7 @@ describeDatabase("managed release upgrade from feedback migration 0061", () => {
     const expected = [
       { created_at: String(monitoring.folderMillis), hash: monitoring.hash },
       { created_at: String(feedback.folderMillis), hash: feedback.hash },
+      { created_at: String(archive.folderMillis), hash: archive.hash },
       { created_at: String(alertKey.folderMillis), hash: alertKey.hash },
     ];
     expect(await journal()).toEqual(expected);
@@ -322,7 +353,7 @@ for (const sourceRelease of COMPATIBLE_MANAGED_RELEASE_BOOTSTRAP_SHAS) {
       const migration = new Client({ connectionString: url.toString() });
       await migration.connect();
       for (const file of (await readdir(join(import.meta.dir, "..", "drizzle")))
-        .filter((name) => /^\d{4}_.*\.sql$/.test(name) && !name.startsWith("0064_"))
+        .filter((name) => /^\d{4}_.*\.sql$/.test(name) && !/^006[45]_/.test(name))
         .sort()) {
         const source = await readFile(
           join(import.meta.dir, "..", "drizzle", file),
@@ -338,7 +369,7 @@ for (const sourceRelease of COMPATIBLE_MANAGED_RELEASE_BOOTSTRAP_SHAS) {
         hash text NOT NULL,
         created_at bigint
       )`);
-      for (const identity of migrations.slice(0, -1)) {
+      for (const identity of migrations.slice(0, -2)) {
         await migration.query(
           `INSERT INTO drizzle.__drizzle_migrations (hash, created_at)
            VALUES ($1, $2)`,
@@ -359,6 +390,12 @@ for (const sourceRelease of COMPATIBLE_MANAGED_RELEASE_BOOTSTRAP_SHAS) {
           hostedInferenceCapability(sourceRelease),
         ]],
       );
+      const canarySource = await readFile(join(import.meta.dir, "..", "drizzle", "0065_ilert_canary_alert_key.sql"), "utf8");
+      await expect(applyReviewedIlertCanaryAlertKeyMigration(pool, sourceRelease, targetRelease,
+        COMPATIBLE_MANAGED_RELEASE_PROTOCOL, migrations, canarySource)).rejects.toThrow("pending migrations");
+      const archiveSource = await readFile(join(import.meta.dir, "..", "drizzle", "0064_scoped_diagnostic_archive.sql"), "utf8");
+      await applyReviewedDiagnosticArchiveMigration(pool, sourceRelease, targetRelease,
+        COMPATIBLE_MANAGED_RELEASE_PROTOCOL, migrations.slice(0, -1), archiveSource);
     }, 30_000);
 
     afterAll(async () => {
@@ -372,7 +409,7 @@ for (const sourceRelease of COMPATIBLE_MANAGED_RELEASE_BOOTSTRAP_SHAS) {
     }, 30_000);
 
     test("applies only the reviewed additive migration atomically without retiring the source", async () => {
-      const source = await readFile(join(import.meta.dir, "..", "drizzle", "0064_ilert_canary_alert_key.sql"), "utf8");
+      const source = await readFile(join(import.meta.dir, "..", "drizzle", "0065_ilert_canary_alert_key.sql"), "utf8");
       const latest = migrations.at(-1)!;
       const previous = migrations.at(-2)!;
       const capabilities = async () => (await pool.query("SELECT name FROM deployment_capabilities ORDER BY name")).rows;

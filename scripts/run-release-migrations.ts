@@ -6,6 +6,7 @@ import { Pool } from "pg";
 
 import {
   COMPATIBLE_MANAGED_RELEASE_PROTOCOL,
+  applyReviewedDiagnosticArchiveMigration,
   applyReviewedFeedbackControlMigration,
   applyReviewedIlertCanaryAlertKeyMigration,
   applyReviewedMonitoringDeliveryMigration,
@@ -81,7 +82,7 @@ export async function runReleaseMigrations(
     spawnCommand,
     signal,
   );
-  // The reviewed migrations above add columns only. Their lookup index is
+  // The reviewed migrations above are additive. Their lookup index is
   // built concurrently here, before preparation, so a failed or blocked build
   // stops the release while the running fleet is unchanged.
   await runReleaseDatabaseCommand(
@@ -186,7 +187,8 @@ export async function prepareReviewedAdditiveMigration(
     const reviewed = [
       { apply: applyReviewedMonitoringDeliveryMigration, file: "0062_monitor_delivery_receipt.sql" },
       { apply: applyReviewedFeedbackControlMigration, file: "0063_review_feedback_control.sql" },
-      { apply: applyReviewedIlertCanaryAlertKeyMigration, file: "0064_ilert_canary_alert_key.sql" },
+      { apply: applyReviewedDiagnosticArchiveMigration, file: "0064_scoped_diagnostic_archive.sql" },
+      { apply: applyReviewedIlertCanaryAlertKeyMigration, file: "0065_ilert_canary_alert_key.sql" },
     ].map((step, index, steps) => {
       const through = migrations.slice(0, migrations.length - (steps.length - 1 - index));
       return { ...step, through, identity: through.at(-1) };
@@ -205,7 +207,10 @@ export async function prepareReviewedAdditiveMigration(
       throw new Error("reviewed feedback control migration is missing its monitoring predecessor");
     }
     if (applied[2] && !applied[1]) {
-      throw new Error("reviewed alert key migration is missing its feedback control predecessor");
+      throw new Error("reviewed diagnostic archive migration is missing its feedback control predecessor");
+    }
+    if (applied[3] && !applied[2]) {
+      throw new Error("reviewed alert key migration is missing its diagnostic archive predecessor");
     }
     // Journaled steps are complete. Only later steps apply in order, so a
     // retry never presents an already recorded migration to its predecessor.

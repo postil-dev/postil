@@ -414,7 +414,7 @@ describe("migration lint", () => {
         import.meta.dir,
         "..",
         "drizzle",
-        "0064_ilert_canary_alert_key.sql",
+        "0065_ilert_canary_alert_key.sql",
       ),
       "utf8",
     );
