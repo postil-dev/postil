@@ -51,8 +51,11 @@ function image(machine: Machine): string {
   return `${machine.image_ref.registry}/${machine.image_ref.repository}@${machine.image_ref.digest}`;
 }
 function healthy(machine: Machine): boolean {
+  const group = machine.config.metadata.fly_process_group;
+  // Fly omits checks for process groups without a configured service check.
+  const checks = machine.checks === undefined && (group === "worker" || group === "monitor") ? [] : machine.checks;
   return machine.state === "started" && machine.host_status === "ok" &&
-    Array.isArray(machine.checks) && machine.checks.every(check => check.status === "passing");
+    Array.isArray(checks) && checks.every(check => check.status === "passing");
 }
 function checkedMachines(value: unknown): Machine[] {
   if (!Array.isArray(value) || !value.every(machine => machine && typeof machine === "object" &&
