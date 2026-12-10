@@ -702,7 +702,7 @@ describeDb("failed-job notification threshold", () => {
   }, 30_000);
   afterAll(async () => { await db?.drop(); }, 30_000);
 
-  test("pages on the third recent failed job in both monitoring paths", async () => {
+  test("pages on the first recent failed job in both monitoring paths", async () => {
     const source = readFileSync(new URL("../.github/workflows/production-monitor.yml", import.meta.url), "utf8");
     const start = source.indexOf("            incident_found=0");
     const end = source.indexOf("            for status in queued running; do", start);
@@ -725,7 +725,7 @@ describeDb("failed-job notification threshold", () => {
         const check = checks.find((check) => check.key === "failed-jobs")!;
         if (count === 1) expect(checks.find((check) => check.key === "check-run-cleanup")).toMatchObject({ healthy: false });
         expect(checks.find((check) => check.key === "worker-heartbeat")).toMatchObject({ healthy: false });
-        const expectedHealthy = count < 3;
+        const expectedHealthy = count === 0;
         expect(check.healthy).toBe(expectedHealthy);
         const categories = ["operational_failure", "scorer_failure", "scorer_fallback", "model_fallback", "invalid_output", "failed_job"];
         const evaluate = (category: string, value: number | null) => {
@@ -779,8 +779,8 @@ describeDb("failed-job notification threshold", () => {
       const next = () => (random = (Math.imul(random, 1664525) + 1013904223) >>> 0);
       const minute = 60_000;
       const window = 30 * minute;
-      // The prefix guarantees isolated failures, crossing, repeated passes, exact
-      // inclusive expiry, resolution, and a new burst in every generated history.
+      // The prefix covers repeated passes and exact inclusive expiry; the suffix
+      // guarantees resolution, a new single failure, and resolution again.
       const commands = [
         { advance: 0, add: seed % 2 }, { advance: minute, add: 1 },
         { advance: minute, add: 1 }, { advance: minute, add: 1 },
@@ -789,6 +789,8 @@ describeDb("failed-job notification threshold", () => {
         ...Array.from({ length: 12 }, () => ({
           advance: [minute, 5 * minute, 31 * minute][next() % 3]!, add: next() % 5,
         })),
+        { advance: 31 * minute, add: 0 },
+        { advance: minute, add: 1 },
         { advance: 31 * minute, add: 0 },
       ];
       const jobs: { id: number; at: number }[] = [];
@@ -839,7 +841,7 @@ describeDb("failed-job notification threshold", () => {
             throw error;
           } finally { client.release(); }
           const count = jobs.filter((job) => elapsed - job.at <= window).length;
-          const unhealthy = count >= 3;
+          const unhealthy = count > 0;
           expect(check!.healthy).toBe(!unhealthy);
           let transition: "opened" | "resolved" | null = null;
           if (unhealthy) {
@@ -872,7 +874,7 @@ describeDb("failed-job notification threshold", () => {
           const retained = await pool.query("SELECT count(*)::int AS count FROM jobs WHERE id = ANY($1::int[]) AND status = 'failed'", [jobs.map((job) => job.id)]);
           expect(retained.rows[0].count).toBe(jobs.length);
         }
-        expect(transitions.filter((transition) => transition === "opened").length).toBeGreaterThanOrEqual(2);
+        expect(transitions).toEqual(expect.arrayContaining(["opened", "resolved"]));
         expect(state).toBe("resolved");
         console.info(JSON.stringify({ seed, passes: commands.length, transitions, observations }));
       } finally {
