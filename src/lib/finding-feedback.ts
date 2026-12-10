@@ -314,16 +314,8 @@ export async function reconcileFindingFeedbackReactions(
     .innerJoin(schema.installations, eq(schema.installations.id, schema.repositories.installationId))
     .where(and(eq(schema.findingPublications.id, findingPublicationId), eq(schema.reviews.status, "completed")))
     .limit(1))[0];
-  const githubCommentId = row?.githubCommentId == null ? Number.NaN : Number(row.githubCommentId);
-  if (!row || !row.githubCommentId || !/^[1-9][0-9]{0,19}$/u.test(row.githubCommentId) ||
-      !Number.isSafeInteger(githubCommentId) || githubCommentId <= 0 ||
-      !Number.isSafeInteger(row.installationId) || row.installationId <= 0 ||
-      !Number.isSafeInteger(row.orgId) || row.orgId == null || row.orgId <= 0 ||
-      !Number.isSafeInteger(row.prAuthorGithubId) || row.prAuthorGithubId == null || row.prAuthorGithubId <= 0 ||
-      typeof row.prAuthorLogin !== "string" || !isGithubLogin(row.prAuthorLogin)) {
-    throw new Error("published finding feedback reconciliation identity is unavailable");
-  }
-  const orgId = row.orgId;
+  // The publication or completed review may have disappeared since scheduling.
+  if (!row) return { captured: 0 };
   await db.insert(schema.findingFeedbackReconciliations).values({
     findingPublicationId,
     attemptCount: 0,
@@ -338,6 +330,16 @@ export async function reconcileFindingFeedbackReactions(
     .returning({ attemptCount: schema.findingFeedbackReconciliations.attemptCount });
   const attemptCount = attemptRows[0]?.attemptCount ?? 1;
   try {
+    const githubCommentId = row.githubCommentId == null ? Number.NaN : Number(row.githubCommentId);
+    if (!row.githubCommentId || !/^[1-9][0-9]{0,19}$/u.test(row.githubCommentId) ||
+        !Number.isSafeInteger(githubCommentId) || githubCommentId <= 0 ||
+        !Number.isSafeInteger(row.installationId) || row.installationId <= 0 ||
+        !Number.isSafeInteger(row.orgId) || row.orgId == null || row.orgId <= 0 ||
+        !Number.isSafeInteger(row.prAuthorGithubId) || row.prAuthorGithubId == null || row.prAuthorGithubId <= 0 ||
+        typeof row.prAuthorLogin !== "string" || !isGithubLogin(row.prAuthorLogin)) {
+      throw new Error("published finding feedback reconciliation identity is unavailable");
+    }
+    const orgId = row.orgId;
     const deadline = AbortSignal.timeout(RECONCILIATION_DEADLINE_MS);
     const token = await getInstallationToken(row.installationId, deadline);
     const reactions = await listPullRequestReviewCommentReactions(
