@@ -548,13 +548,14 @@ OIDC identity and sends monitor and canary events with the
 `ILERT_INTEGRATION_KEY` Event API credential. The management credential is not
 part of the application environment. Its
 `POSTIL_ILERT_ALERT_SOURCE_ID` GitHub Actions variable selects the alert source
-whose action is reconciled. `POSTIL_ILERT_WEBHOOK_SECRET` supplies the receiver
+whose action is verified. `POSTIL_ILERT_WEBHOOK_SECRET` supplies the receiver
 password embedded as URL-encoded HTTP Basic credentials in that action, and
 `POSTIL_ILERT_RECEIVER_ORIGIN` selects its strictly validated HTTPS origin. The
-reconciliation workflow loads the receiver password from the secret record that
-also supplies the deployed receiver's runtime secret. Reconciliation verifies that the deployed receiver accepts the
-credential before it creates or updates the action. Before any action mutation
-or Event API mutation, reconciliation reads `GET /api/alert-sources/{id}` with
+verification workflow loads the receiver password from the secret record that
+also supplies the deployed receiver's runtime secret. The operator configures
+the action in iLert. The workflow requires an exact match and verifies that the
+deployed receiver accepts the credential. It does not create or update alert
+actions. Before Event API mutation, verification reads `GET /api/alert-sources/{id}` with
 the configured numeric source id and the management bearer credential. The
 returned numeric source id, Event API type, and Event API integration key must
 match the configured source. The key, management authorization, integration
@@ -592,7 +593,7 @@ A cleaned handoff still performs this
 management sweep to resolve a delayed Event API duplicate. If the producer
 output is unavailable, the finalizer uses its running attempt to reconstruct
 the deterministic identity. It never reads receiver configuration or
-reconciles the action. A manual dispatch that requests both `test_alert` and
+changes the action. A manual dispatch that requests both `test_alert` and
 `reconcile_alert_stream` fails in the trust job before any credentialed job
 starts, because the finalizer resolves the compatibility key that the operator
 test alert uses. A requested test alert is sent only when the smoke and release
@@ -610,22 +611,21 @@ changing inventory. It has no Event API credential and cannot emit a canary
 or resolve the stable `postil-production-monitor` alert or an arbitrary alert.
 Management cleanup validates the source
 numeric id and API type without requiring an older Event API key to remain
-bound; Event API mutations and action reconciliation retain the full
+bound; Event API mutations and action verification retain the full
 integration-key binding. The command supports `--dry-run`, `--canary`,
-`--finalize-canary`, and `--sweep-canary-orphans`; unflagged live reconciliation
+`--finalize-canary`, and `--sweep-canary-orphans`; unflagged live verification
 is rejected because it has no recoverable command. The canary does not open
 the authenticated operator SSE stream.
 
 iLert supplies offset pagination rather than a snapshot, cursor, or exact-key
 filter. The bounded count and repeated-inventory checks provide evidence for a
 complete scan and fail closed on observed churn; they do not claim atomic
-absence proof. The reconciler revalidates the numeric source ID, API integration
-type, and integration-key binding at every alert-action and Event API mutation,
-then reloads the complete reserved-action inventory after an action mutation.
-The alert-action API has no conditional-write precondition, so a concurrent
-out-of-band action update can still occur after the final guard read. The
-reconciler detects conflicting pre- and post-mutation state and fails closed;
-it does not claim compare-and-swap behavior.
+absence proof. The verifier revalidates the numeric source ID, API integration
+type, integration-key binding, and reserved action before canary delivery.
+The alert-action API has no conditional-write precondition, so automatic action
+updates would risk overwriting an out-of-band operator change. Action creation,
+drift repair, and credential rotation require manual configuration before the
+canary can run.
 Deployment preserves runtime secret metadata and stages no receiver credential.
 The `--validate-webhook-secret` command checks a receiver secret against the
 printable-ASCII length and diversity contract used by the receiver.

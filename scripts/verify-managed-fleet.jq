@@ -5,9 +5,17 @@ def release_group:
     .config.metadata.fly_process_group == "monitor"
   )];
 
+def resolved_image:
+  .image_ref |
+  if (.registry | type == "string" and length > 0) and
+     (.repository | type == "string" and length > 0) and
+     (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+  then .registry + "/" + .repository + "@" + .digest
+  else error("managed image identity is unresolved") end;
+
 release_group as $release
 | [$release[] | select(.config.metadata.fly_platform_version == "v2")] as $managed
-| [$managed[].config.image] | unique as $images
+| [$managed[] | resolved_image] | unique as $images
 | [$managed[] | select(
     .config.metadata.fly_process_group == "web" and .state == "started"
   )] as $web

@@ -158,8 +158,8 @@ async function defaultPrepareAndVerifyCompatibleRelease(
       "SELECT id, mode FROM review_feedback_control",
     );
     if (feedbackControl.rows.length !== 1 || feedbackControl.rows[0]?.id !== 1 ||
-        feedbackControl.rows[0].mode !== "disabled") {
-      throw new Error("release feedback control must be disabled");
+        !["disabled", "enabled", "inherit"].includes(feedbackControl.rows[0].mode)) {
+      throw new Error("release feedback control singleton or mode is invalid");
     }
   } finally {
     await pool.end();
@@ -207,11 +207,10 @@ export async function prepareReviewedAdditiveMigration(
     if (applied[2] && !applied[1]) {
       throw new Error("reviewed alert key migration is missing its feedback control predecessor");
     }
-    // The latest journaled step is verified against exactly its own history,
-    // and every later step applies in order. A retry therefore never presents
-    // an already journaled migration to an earlier step as unknown.
+    // Journaled steps are complete. Only later steps apply in order, so a
+    // retry never presents an already recorded migration to its predecessor.
     let pending = false;
-    for (const step of reviewed.slice(Math.max(latestApplied, 0))) {
+    for (const step of reviewed.slice(latestApplied + 1)) {
       const stepPending = await step.apply(
         pool,
         sourceReleaseSha,

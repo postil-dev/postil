@@ -201,7 +201,6 @@ export async function readGitHubReviewFeedback(
           thread.comments?.pageInfo?.hasNextPage !== false || !Array.isArray(comments)) {
         throw new Error("review feedback published thread is incomplete");
       }
-      if (threads.length >= 20) throw new Error("review feedback exceeds 20 published threads");
       const replies: ObservedFeedbackThread["comments"] = [];
       for (const comment of comments.slice(1)) {
         const author = human(comment.author);
@@ -418,20 +417,13 @@ export async function resolveGitHubReviewThreads(
       if (!observation.githubThreadId) {
         throw new Error("GitHub review thread resolution omitted its thread identity");
       }
-      if (
-        observation.viewerCanResolve === false &&
-        observation.state === "outdated"
-      ) {
+      if (observation.viewerCanResolve === false) {
         // The finding is already terminal in Postil. Preserve the forge's
-        // outdated state when this viewer cannot resolve its old thread.
+        // actual state when this viewer cannot resolve its old thread.
         continue;
       }
       if (observation.viewerCanResolve !== true) {
-        throw new Error(
-          observation.viewerCanResolve === false
-            ? "GitHub cannot resolve an active Postil review thread"
-            : "GitHub review thread resolution capability is unknown",
-        );
+        throw new Error("GitHub review thread resolution capability is unknown");
       }
       threadIds.add(observation.githubThreadId);
     }

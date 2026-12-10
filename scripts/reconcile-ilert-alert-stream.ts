@@ -211,49 +211,6 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-// The detail response includes read-only and expanded relations. Only these
-// independently writable action fields belong in an existing-action PUT.
-// A nonzero delay also requires its corresponding trigger in the PUT body.
-function carriedAlertActionFields(action: Json, triggerTypes?: readonly string[]): Json {
-  const carried: Json = {};
-  if (Array.isArray(action.teams)) {
-    const ids = relationIds(action.teams);
-    if (ids === null) throw new Error("iLert returned invalid alert-action teams");
-    carried.teams = ids.sort((left, right) => left - right).map((id) => ({ id }));
-  } else if (action.teams !== undefined && action.teams !== null) {
-    throw new Error("iLert returned invalid alert-action teams");
-  }
-  for (const [key, maximum, triggerType] of [
-    ["escalationEndedDelaySec", 7_200, "alert-escalation-ended"],
-    ["notResolvedDelaySec", 172_800, "v-alert-not-resolved"],
-  ] as const) {
-    const value = action[key];
-    if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= maximum) {
-      if (value > 0 && triggerTypes && !triggerTypes.includes(triggerType)) {
-        throw new Error(`iLert alert-action ${key} requires its trigger type`);
-      }
-      carried[key] = value;
-    } else if (value !== undefined && value !== null) {
-      throw new Error(`iLert returned an invalid alert-action ${key}`);
-    }
-  }
-  if (typeof action.connectorId === "string") {
-    carried.connectorId = action.connectorId;
-  } else if (action.connectorId !== undefined && action.connectorId !== null) {
-    throw new Error("iLert returned an invalid alert-action connectorId");
-  }
-  return carried;
-}
-
-function normalizedCarriedAlertActionFields(fields: Json): Json {
-  return {
-    teams: fields.teams ?? [],
-    connectorId: fields.connectorId ?? "",
-    escalationEndedDelaySec: fields.escalationEndedDelaySec ?? 0,
-    notResolvedDelaySec: fields.notResolvedDelaySec ?? 0,
-  };
-}
-
 export async function reconcileIlertAlertAction(
   options: ReconcileOptions,
 ): Promise<ReconcileResult> {
@@ -292,6 +249,9 @@ export async function reconcileIlertAlertAction(
   if (options.dryRun) {
     return { actionId: existing ? actionId(existing) : null, operation };
   }
+  if (!existing || operation !== "unchanged") {
+    throw new Error(`iLert reserved alert action requires manual ${operation} before canary delivery`);
+  }
   const identity = requireCanaryRunIdentity(options.runId, options.runAttempt);
   await precleanPriorAttemptKeys({
     apiKey: options.apiKey,
@@ -302,159 +262,19 @@ export async function reconcileIlertAlertAction(
     sleep,
     sourceId: options.sourceId,
   });
-
-  await preflightReceiver(
-    fetchFn,
-    receiverOrigin,
-    options.webhookSecret,
-    deadline,
-    sleep,
+  await preflightReceiver(fetchFn, receiverOrigin, options.webhookSecret, deadline, sleep);
+  const verifiedSource = await loadIntegrationBoundAlertSource(
+    fetchFn, options.apiKey, options.integrationKey, options.sourceId, deadline, sleep,
   );
-  // The cleanup and receiver preflight can take most of the reconciliation
-  // budget. Re-read both identities at the mutation boundary so a concurrent
-  // action or source change observed before dispatch rejects the stale plan.
-  const boundarySource = await loadIntegrationBoundAlertSource(
-    fetchFn,
-    options.apiKey,
-    options.integrationKey,
-    options.sourceId,
-    deadline,
-    sleep,
-  );
-  const boundaryDesired = desiredAlertAction(
-    boundarySource,
-    options.webhookSecret,
-    receiverOrigin,
-  );
-  if (!sameJson(desired, boundaryDesired)) {
-    throw new Error("iLert alert-action source binding changed before mutation");
+  if (!sameJson(desired, desiredAlertAction(verifiedSource, options.webhookSecret, receiverOrigin))) {
+    throw new Error("iLert alert-action source binding changed before canary delivery");
   }
-  const boundaryActions = await loadCandidateActions(
-    fetchFn,
-    options.apiKey,
-    boundaryDesired,
-    deadline,
-    sleep,
-  );
-  const boundaryExisting = reservedCandidate(
-    boundaryActions,
-    boundaryDesired,
-    options.sourceId,
-  );
-  if (!existing && boundaryExisting) {
-    throw new Error("A Postil alert action appeared before creation; refusing to submit POST");
+  const verifiedActions = await loadCandidateActions(fetchFn, options.apiKey, desired, deadline, sleep);
+  const verified = reservedCandidate(verifiedActions, desired, options.sourceId);
+  if (!verified || actionId(verified) !== actionId(existing) || !sameJson(verified, existing)) {
+    throw new Error("iLert reserved alert action changed before canary delivery");
   }
-  if (
-    existing &&
-    (!boundaryExisting ||
-      actionId(existing) !== actionId(boundaryExisting) ||
-      !sameJson(existing, boundaryExisting))
-  ) {
-    throw new Error("iLert reserved alert action changed before mutation");
-  }
-  if (operation === "unchanged") {
-    return { actionId: actionId(existing), operation };
-  }
-  const id = boundaryExisting ? actionId(boundaryExisting) : null;
-  const carried = boundaryExisting
-    ? carriedAlertActionFields(boundaryExisting, strings(boundaryDesired.triggerTypes))
-    : {};
-  // The guard runs immediately before every action mutation attempt, including
-  // a retry after a transient response. Receiver acceptance comes first; the
-  // source binding and complete continuity-safe action inventory then form the
-  // final reads before the request deadline is recomputed and the mutation is
-  // dispatched. The provider offers no conditional write, so an out-of-band
-  // change after these reads remains a detected postcondition risk.
-  const beforeMutationAttempt: BeforeMutationAttempt = async () => {
-    await preflightReceiver(
-      fetchFn,
-      receiverOrigin,
-      options.webhookSecret,
-      deadline,
-      sleep,
-    );
-    const attemptSource = await loadIntegrationBoundAlertSource(
-      fetchFn,
-      options.apiKey,
-      options.integrationKey,
-      options.sourceId,
-      deadline,
-      sleep,
-    );
-    const attemptDesired = desiredAlertAction(
-      attemptSource,
-      options.webhookSecret,
-      receiverOrigin,
-    );
-    if (!sameJson(boundaryDesired, attemptDesired)) {
-      throw new Error("iLert alert-action source binding changed before mutation");
-    }
-    const attemptActions = await loadCandidateActions(
-      fetchFn,
-      options.apiKey,
-      attemptDesired,
-      deadline,
-      sleep,
-    );
-    const attemptExisting = reservedCandidate(
-      attemptActions,
-      attemptDesired,
-      options.sourceId,
-    );
-    if (!id && attemptExisting) {
-      throw new Error("A Postil alert action appeared before creation; refusing to submit POST");
-    }
-    if (
-      id &&
-      (!attemptExisting ||
-        actionId(attemptExisting) !== id ||
-        !sameJson(attemptExisting, boundaryExisting))
-    ) {
-      throw new Error("iLert reserved alert action changed before mutation");
-    }
-  };
-  const result = id
-    ? requireObject(
-      await management(
-        fetchFn,
-        options.apiKey,
-        `/alert-actions/${encodeURIComponent(id)}?include=conditions`,
-        {
-          method: "PUT",
-          body: JSON.stringify({ ...carried, ...boundaryDesired, id }),
-        },
-        deadline,
-        sleep,
-        false,
-        beforeMutationAttempt,
-      ),
-      "iLert returned an invalid alert action",
-    )
-    : await createAlertActionSafely({
-      apiKey: options.apiKey,
-      deadline,
-      desired: boundaryDesired,
-      fetchFn,
-      beforeMutationAttempt,
-      sleep,
-      sourceId: options.sourceId,
-    });
-  const resultId = actionId(result);
-  if (id && resultId !== id) {
-    throw new Error("iLert returned a different alert action after update");
-  }
-  await confirmUniqueMutatedAlertAction({
-    apiKey: options.apiKey,
-    beforeMutationAttempt,
-    deadline,
-    desired: boundaryDesired,
-    expectedId: resultId,
-    carried: id ? carried : undefined,
-    fetchFn,
-    sleep,
-    sourceId: options.sourceId,
-  });
-  return { actionId: resultId, operation };
+  return { actionId: actionId(verified), operation: "unchanged" };
 }
 
 export async function verifyIlertWebhookCanary(
@@ -1892,88 +1712,6 @@ function alertSourceId(alert: Json): number | null {
   return positiveNumber(object(alert.alertSource)?.id);
 }
 
-interface CreateAlertActionOptions {
-  apiKey: string;
-  beforeMutationAttempt: BeforeMutationAttempt;
-  deadline: Deadline;
-  desired: Json;
-  fetchFn: Fetch;
-  sleep: Sleep;
-  sourceId: number;
-}
-
-async function createAlertActionSafely(
-  options: CreateAlertActionOptions,
-): Promise<Json> {
-  let created: Json;
-  try {
-    created = await managementOnce(
-      options.fetchFn,
-      options.apiKey,
-      "/alert-actions?include=conditions",
-      { method: "POST", body: JSON.stringify(options.desired) },
-      options.deadline,
-      options.beforeMutationAttempt,
-    );
-  } catch (error) {
-    if (!(error instanceof AmbiguousAlertActionCreateError)) throw error;
-    const candidate = await loadReservedAlertAction(options);
-    if (candidate && equivalentAlertAction(candidate, options.desired)) return candidate;
-    throw new Error(
-      "iLert alert-action creation was ambiguous; refusing to submit a second POST",
-    );
-  }
-  const candidate = await loadReservedAlertAction(options);
-  if (
-    !candidate ||
-    !equivalentAlertAction(candidate, options.desired) ||
-    actionId(candidate) !== actionId(created)
-  ) {
-    throw new Error("iLert did not confirm the created alert action in the global inventory");
-  }
-  return candidate;
-}
-
-async function loadReservedAlertAction(
-  options: CreateAlertActionOptions,
-): Promise<Json | undefined> {
-  const candidates = await loadCandidateActions(
-    options.fetchFn,
-    options.apiKey,
-    options.desired,
-    options.deadline,
-    options.sleep,
-  );
-  return reservedCandidate(candidates, options.desired, options.sourceId);
-}
-
-async function confirmUniqueMutatedAlertAction(
-  options: CreateAlertActionOptions & { expectedId: string; carried?: Json },
-): Promise<void> {
-  const candidates = await loadCandidateActions(
-    options.fetchFn,
-    options.apiKey,
-    options.desired,
-    options.deadline,
-    options.sleep,
-  );
-  const candidate = reservedCandidate(candidates, options.desired, options.sourceId);
-  if (!candidate || actionId(candidate) !== options.expectedId) {
-    throw new Error(
-      "iLert did not retain exactly one reconciled alert action after mutation",
-    );
-  }
-  if (!equivalentAlertAction(candidate, options.desired)) {
-    throw new Error("iLert did not retain the reconciled alert action");
-  }
-  if (options.carried && !sameJson(
-    normalizedCarriedAlertActionFields(carriedAlertActionFields(candidate)),
-    normalizedCarriedAlertActionFields(options.carried),
-  )) {
-    throw new Error("iLert did not retain the existing alert-action fields");
-  }
-}
-
 function reservedCandidate(
   candidates: readonly Json[],
   desired: Json,
@@ -1995,47 +1733,6 @@ function reservedCandidate(
     );
   }
   return candidates[0];
-}
-
-async function managementOnce(
-  fetchFn: Fetch,
-  apiKey: string,
-  path: string,
-  init: RequestInit,
-  deadline: Deadline,
-  beforeAttempt?: BeforeMutationAttempt,
-): Promise<Json> {
-  assertBeforeDeadline(deadline);
-  await beforeAttempt?.();
-  assertBeforeDeadline(deadline);
-  const timeout = Math.min(REQUEST_TIMEOUT_MS, remaining(deadline));
-  try {
-    const response = await fetchFn(`${API_BASE}${path}`, {
-      ...init,
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${apiKey}`,
-        ...(init.body ? { "content-type": "application/json" } : {}),
-      },
-      signal: AbortSignal.timeout(timeout),
-    });
-    if (!response.ok) {
-      await releaseResponseBody(response);
-      throw new Error(`iLert alert-action creation request is ambiguous after HTTP ${response.status}`);
-    }
-    return requireObject(
-      await parseJson(response),
-      "iLert returned an invalid alert action",
-    );
-  } catch (error) {
-    throw new AmbiguousAlertActionCreateError(error);
-  }
-}
-
-class AmbiguousAlertActionCreateError extends Error {
-  constructor(cause: unknown) {
-    super("iLert alert-action creation request is ambiguous", { cause });
-  }
 }
 
 async function parseJson(response: Response): Promise<unknown> {
@@ -2379,7 +2076,7 @@ function requireCanaryRunIdentity(
 ): { runAttempt: number; runId: string } {
   if (!runId || !runAttempt) {
     throw new Error(
-      "POSTIL_ILERT_CANARY_RUN_ID and POSTIL_ILERT_CANARY_RUN_ATTEMPT are required for live reconciliation",
+      "POSTIL_ILERT_CANARY_RUN_ID and POSTIL_ILERT_CANARY_RUN_ATTEMPT are required for canary delivery",
     );
   }
   return canaryRunIdentity(runId, runAttempt);
@@ -2558,7 +2255,7 @@ export async function runCli(options: CliOptions = {}): Promise<void> {
   const sweepCanaryOrphans = args.includes("--sweep-canary-orphans");
   const validateWebhookSecret = args.includes("--validate-webhook-secret");
   if (validateWebhookSecret && (dryRun || canary || finalizeCanary || sweepCanaryOrphans)) {
-    throw new Error("--validate-webhook-secret cannot be combined with reconciliation commands");
+    throw new Error("--validate-webhook-secret cannot be combined with canary commands");
   }
   if (dryRun && (canary || finalizeCanary || sweepCanaryOrphans)) {
     throw new Error("--dry-run cannot be combined with a canary command");
@@ -2570,7 +2267,7 @@ export async function runCli(options: CliOptions = {}): Promise<void> {
   }
   if (!validateWebhookSecret && !dryRun && !canary && !finalizeCanary && !sweepCanaryOrphans) {
     throw new Error(
-      "usage: live reconciliation requires --canary or --sweep-canary-orphans; use --dry-run to preview",
+      "usage: live verification requires --canary or --sweep-canary-orphans; use --dry-run to preview",
     );
   }
   const values = options.env ?? process.env;
@@ -2638,7 +2335,7 @@ export async function runCli(options: CliOptions = {}): Promise<void> {
     runAttempt,
     runId,
   });
-  log(`iLert webhook-action reconciliation${dryRun ? " plan" : ""}: ${result.operation}`);
+  log(`iLert webhook-action verification${dryRun ? " plan" : ""}: ${result.operation}`);
   if (canary) {
     let alertAccepted = false;
     try {

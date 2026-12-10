@@ -83,18 +83,16 @@ runs:
           } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           exit 0
         fi
-        jq -n \
-          --arg key "${ILERT_INTEGRATION_KEY}" \
+        status="$(jq -n \
           --arg eventType "${EVENT_TYPE}" \
           --arg summary "${SUMMARY}" \
           --arg alertKey "${ALERT_KEY}" \
           --arg details "${DETAILS}" \
           --arg priority "${PRIORITY}" \
-          '{integrationKey: $key, eventType: $eventType, summary: $summary, alertKey: $alertKey}
+          '{integrationKey: env.ILERT_INTEGRATION_KEY, eventType: $eventType, summary: $summary, alertKey: $alertKey}
            + (if $details != "" then {details: $details} else {} end)
            + (if $eventType == "ALERT" then {priority: $priority} else {} end)' \
-          > "${RUNNER_TEMP}/ilert-event.json"
-        status="$(curl \
+          | curl \
           --silent \
           --show-error \
           --connect-timeout 5 \
@@ -104,11 +102,10 @@ runs:
           --retry-max-time 45 \
           --retry-all-errors \
           --header 'Content-Type: application/json' \
-          --data @"${RUNNER_TEMP}/ilert-event.json" \
+          --data-binary @- \
           --output /dev/null \
           --write-out '%{http_code}' \
           https://api.ilert.com/api/events)"
-        rm -f "${RUNNER_TEMP}/ilert-event.json"
         if [[ "${status}" != 2* ]]; then
           echo "ilert ${EVENT_TYPE} delivery failed with HTTP ${status}"
           exit 1

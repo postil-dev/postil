@@ -232,7 +232,7 @@ describe("production monitor workflow", () => {
     };
     expect(source).toContain("reconcile_alert_stream:");
     expect(source).toContain(
-      "description: Reconcile the iLert webhook action and send then resolve a HIGH-priority production test alert; it can invoke the escalation path; cannot be combined with test_alert",
+      "description: Verify the configured iLert webhook action and send then resolve a HIGH-priority production test alert; it can invoke the escalation path; cannot be combined with test_alert",
     );
     const architecture = await readFile(
       new URL("../ARCHITECTURE.md", import.meta.url),
@@ -256,9 +256,9 @@ describe("production monitor workflow", () => {
     expect(source).toContain("POSTIL_ILERT_CANARY_RUN_ATTEMPT");
     const alertStream = workflow.jobs["alert-stream"];
     expect(alertStream?.needs).toEqual(["deployment-trust", "smoke", "release-recovery"]);
-    const setupAndSecretLoadBudgetMinutes = 5;
+    const setupAndSecretLoadBudgetMinutes = 4;
     const runnerHeadroomMinutes = 8;
-    expect(alertStream?.name).toBe("Reconcile and verify iLert webhook delivery");
+    expect(alertStream?.name).toBe("Verify iLert webhook delivery");
     expect(alertStream?.if).toBe(
       "${{ always() && needs.deployment-trust.outputs.trusted == 'true' && inputs.reconcile_alert_stream == true && needs.smoke.result == 'success' && needs.release-recovery.result == 'success' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}",
     );
@@ -267,19 +267,19 @@ describe("production monitor workflow", () => {
       "producer-attempt": "${{ steps.canary.outputs.producer_attempt }}",
     });
     expect(alertStream?.steps?.map((step) => step.name)).toContain(
-      "Preview iLert alert-stream reconciliation",
+      "Preview iLert alert-stream configuration",
     );
     expect(alertStream?.steps?.map((step) => step.name)).toContain(
-      "Reconcile and verify the attempt-specific iLert webhook canary",
+      "Verify the attempt-specific iLert webhook canary",
     );
     const preview = alertStream?.steps?.find(
-      (step) => step.name === "Preview iLert alert-stream reconciliation",
+      (step) => step.name === "Preview iLert alert-stream configuration",
     );
     const canary = alertStream?.steps?.find(
-      (step) => step.name === "Reconcile and verify the attempt-specific iLert webhook canary",
+      (step) => step.name === "Verify the attempt-specific iLert webhook canary",
     );
-    const alertStreamSetupSteps = (alertStream?.steps ?? []).slice(0, 5);
-    expect(alertStreamSetupSteps.map((step) => step["timeout-minutes"])).toEqual([1, 1, 1, 1, 1]);
+    const alertStreamSetupSteps = (alertStream?.steps ?? []).slice(0, 4);
+    expect(alertStreamSetupSteps.map((step) => step["timeout-minutes"])).toEqual([1, 1, 1, 1]);
     expect(alertStreamSetupSteps.reduce(
       (total, step) => total + (step["timeout-minutes"] ?? 0),
       0,
@@ -342,9 +342,9 @@ describe("production monitor workflow", () => {
     );
     const finalizerHeadroomMinutes = 2;
     expect(finalizerCleanupIndex).toBe((finalizer?.steps?.length ?? 0) - 1);
-    expect(finalizerSetupSteps).toHaveLength(4);
-    expect(finalizerSetupSteps.map((step) => step["timeout-minutes"])).toEqual([1, 1, 1, 1]);
-    expect(finalizerSetupBudgetMinutes).toBe(4);
+    expect(finalizerSetupSteps).toHaveLength(3);
+    expect(finalizerSetupSteps.map((step) => step["timeout-minutes"])).toEqual([1, 1, 1]);
+    expect(finalizerSetupBudgetMinutes).toBe(3);
     expect(boundedStepMinutes(finalizerCleanup)).toBe(4);
     expect(
       finalizerSetupBudgetMinutes +
@@ -381,8 +381,8 @@ describe("production monitor workflow", () => {
         typeof step.with?.["secret-path"] === "string",
       )).toBe(true);
     };
-    expectScopedSecretLoads(alertStream, ["ILERT_API_KEY", "ILERT_INTEGRATION_KEY", "POSTIL_ILERT_WEBHOOK_SECRET"]);
-    expectScopedSecretLoads(finalizer, ["ILERT_API_KEY", "ILERT_INTEGRATION_KEY"]);
+    expectScopedSecretLoads(alertStream, ["ILERT_API_KEY", "POSTIL_ILERT_WEBHOOK_SECRET"]);
+    expectScopedSecretLoads(finalizer, ["ILERT_API_KEY"]);
     for (const job of [alertStream, finalizer]) {
       const managementLoad = job?.steps?.find((step) =>
         step.with?.["secret-name"] === "ILERT_API_KEY"
@@ -395,20 +395,12 @@ describe("production monitor workflow", () => {
     expect(workflow.jobs.notify?.if).toBe(
       "${{ always() && needs.deployment-trust.outputs.trusted == 'true' && (needs.smoke.result == 'failure' || needs.release-recovery.result == 'failure' || needs.release-recovery.result == 'cancelled' || (inputs.test_alert == true && needs.smoke.result == 'success' && needs.release-recovery.result == 'success')) && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}",
     );
-    const notifySecret = workflow.jobs.notify?.steps?.find(
-      (step) => step.name === "Load required iLert integration secret from Infisical",
-    );
-    expect(notifySecret).toMatchObject({
-      uses: "Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db",
-      with: {
-        "secret-name": "ILERT_INTEGRATION_KEY",
-        "secret-path": "/postil",
-      },
-    });
-    expect(notifySecret).not.toHaveProperty("continue-on-error");
+    expect(workflow.jobs.notify?.steps?.some((step) => step.with?.["secret-name"] === "ILERT_INTEGRATION_KEY"))
+      .toBe(false);
     expect(workflow.jobs.notify?.steps?.find((step) => step.name === "Send ilert event"))
       .toMatchObject({
         uses: "./.github/actions/ilert-event",
+        env: { ILERT_INTEGRATION_KEY: "${{ secrets.ILERT_INTEGRATION_KEY }}" },
         with: { "require-delivery": true },
       });
     expect(workflow.jobs.resolve?.if).toBe(
@@ -441,17 +433,14 @@ describe("production monitor workflow", () => {
     );
     expect(finalizer.if).not.toContain("needs.notify.result == 'success'");
     expect(finalizer["timeout-minutes"]).toBe(5);
-    expect(finalizer.steps.map((step) => step["timeout-minutes"])).toEqual([1, 1, 2]);
-    const secretLoad = (job: typeof notify) => job.steps.find(
-      (step) => step.with?.["secret-name"] === "ILERT_INTEGRATION_KEY",
-    );
-    expect(secretLoad(finalizer)).toEqual(secretLoad(notify));
-    expect(finalizer.steps.filter((step) => step.with?.["secret-name"])).toHaveLength(1);
+    expect(finalizer.steps.map((step) => step["timeout-minutes"])).toEqual([1, 2]);
+    expect(finalizer.steps.filter((step) => step.with?.["secret-name"])).toHaveLength(0);
     const notification = notify.steps.find((step) => step.name === "Send ilert event")!;
     const resolution = finalizer.steps.find((step) => step.name === "Resolve ilert test alert")!;
     expect(notification.with?.["alert-key"]).toContain("postil-production-monitor-test");
     expect(resolution).toMatchObject({
       uses: "./.github/actions/ilert-event",
+      env: { ILERT_INTEGRATION_KEY: "${{ secrets.ILERT_INTEGRATION_KEY }}" },
       with: {
         "event-type": "RESOLVE",
         "alert-key": "postil-production-monitor-test",
@@ -528,9 +517,8 @@ describe("production monitor workflow", () => {
     const curl = join(workingDirectory, "curl");
     writeFileSync(curl, `#!/usr/bin/env bash
 set -euo pipefail
-for argument in "$@"; do
-  if [[ "$argument" == @* ]]; then payload="\${argument#@}"; fi
-done
+payload="$RUNNER_TEMP/event-payload"
+cat > "$payload"
 jq -c . "$payload" >> "${eventsFile}"
 if jq -e '.eventType == "ALERT"' "$payload" >/dev/null; then
   printf '500'
@@ -829,18 +817,11 @@ fi
     expect(resolve.if).toBe(
       "${{ needs.deployment-trust.outputs.trusted == 'true' && needs.smoke.result == 'success' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') && (github.event_name != 'workflow_dispatch' || inputs.reconcile_alert_stream != true) && inputs.test_alert != true }}",
     );
-    expect(resolve.steps.some((step) => step.name === "Check whether the previous run failed")).toBe(false);
-    expect(resolve.steps.find((step) => step.name === "Load iLert integration secret from Infisical")).toMatchObject({
-      uses: "Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db",
-      with: {
-        "secret-name": "ILERT_INTEGRATION_KEY",
-        "secret-path": "/postil",
-      },
-    });
-    expect(resolve.steps.find((step) => step.name === "Load iLert integration secret from Infisical"))
-      .not.toHaveProperty("continue-on-error");
+    expect(resolve.steps.some((step) => step.name === "Check whether the previous run failed")).toBe(true);
     expect(resolve.steps.find((step) => step.name === "Resolve ilert alert")).toMatchObject({
       uses: "./.github/actions/ilert-event",
+      if: "${{ steps.previous.outputs.conclusion == 'failure' }}",
+      env: { ILERT_INTEGRATION_KEY: "${{ secrets.ILERT_INTEGRATION_KEY }}" },
       with: { "require-delivery": true },
     });
   });

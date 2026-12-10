@@ -20,7 +20,7 @@ on:
         type: boolean
         default: false
       reconcile_alert_stream:
-        description: Reconcile the iLert webhook action and send then resolve a HIGH-priority production test alert; it can invoke the escalation path; cannot be combined with test_alert
+        description: Verify the configured iLert webhook action and send then resolve a HIGH-priority production test alert; it can invoke the escalation path; cannot be combined with test_alert
         required: false
         type: boolean
         default: false
@@ -706,7 +706,7 @@ jobs:
         run: timeout 14m bun run scripts/reconcile-ilert-alert-stream.ts --sweep-canary-orphans
 
   alert-stream:
-    name: Reconcile and verify iLert webhook delivery
+    name: Verify iLert webhook delivery
     needs: [deployment-trust, smoke, release-recovery]
     outputs:
       alert-submitted: ${{ steps.canary.outputs.alert_submitted }}
@@ -745,17 +745,6 @@ jobs:
           domain: https://eu.infisical.com
           secret-path: /
           secret-name: ILERT_API_KEY
-      - name: Load iLert integration secret from Infisical
-        uses: Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db # v1.0.17
-        timeout-minutes: 1
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
-          secret-name: ILERT_INTEGRATION_KEY
       - name: Load Postil webhook secret from Infisical
         uses: Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db # v1.0.17
         timeout-minutes: 1
@@ -767,14 +756,16 @@ jobs:
           domain: https://eu.infisical.com
           secret-path: /postil
           secret-name: POSTIL_ILERT_WEBHOOK_SECRET
-      - name: Preview iLert alert-stream reconciliation
+      - name: Preview iLert alert-stream configuration
         env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
           POSTIL_ILERT_ALERT_SOURCE_ID: ${{ vars.POSTIL_ILERT_ALERT_SOURCE_ID }}
           POSTIL_ILERT_RECEIVER_ORIGIN: https://postil.dev
         run: timeout 7m bun run scripts/reconcile-ilert-alert-stream.ts --dry-run
-      - name: Reconcile and verify the attempt-specific iLert webhook canary
+      - name: Verify the attempt-specific iLert webhook canary
         id: canary
         env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
           POSTIL_ILERT_ALERT_SOURCE_ID: ${{ vars.POSTIL_ILERT_ALERT_SOURCE_ID }}
           POSTIL_ILERT_CANARY_RUN_ATTEMPT: ${{ github.run_attempt }}
           POSTIL_ILERT_CANARY_RUN_ID: ${{ github.run_id }}
@@ -786,6 +777,7 @@ jobs:
       - name: Resolve and stabilize the current iLert canary before job exit
         if: ${{ always() && steps.canary.outcome != 'skipped' }}
         env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
           POSTIL_ILERT_ALERT_SOURCE_ID: ${{ vars.POSTIL_ILERT_ALERT_SOURCE_ID }}
           POSTIL_ILERT_CANARY_ALERT_SUBMITTED: ${{ steps.canary.outputs.alert_submitted }}
           POSTIL_ILERT_CANARY_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -808,7 +800,7 @@ jobs:
     # Four explicitly bounded setup steps take at most four minutes, followed
     # by four minutes for cleanup and two minutes of runner headroom. The
     # 11-minute cap is strictly larger than that complete budget. It never
-    # reconciles the action.
+    # changes the action.
     timeout-minutes: 11
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -830,19 +822,9 @@ jobs:
           domain: https://eu.infisical.com
           secret-path: /
           secret-name: ILERT_API_KEY
-      - name: Load iLert integration secret from Infisical
-        uses: Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db # v1.0.17
-        timeout-minutes: 1
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
-          secret-name: ILERT_INTEGRATION_KEY
       - name: Resolve and stabilize the reconstructible iLert canary
         env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
           POSTIL_ILERT_ALERT_SOURCE_ID: ${{ vars.POSTIL_ILERT_ALERT_SOURCE_ID }}
           POSTIL_ILERT_CANARY_ALERT_SUBMITTED: ${{ needs.alert-stream.outputs.alert-submitted }}
           POSTIL_ILERT_CANARY_RUN_ATTEMPT: ${{ needs.alert-stream.outputs.producer-attempt || github.run_attempt }}
@@ -860,28 +842,16 @@ jobs:
     if: ${{ always() && needs.deployment-trust.outputs.trusted == 'true' && (needs.smoke.result == 'failure' || needs.release-recovery.result == 'failure' || needs.release-recovery.result == 'cancelled' || (inputs.test_alert == true && needs.smoke.result == 'success' && needs.release-recovery.result == 'success')) && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
-    # Checkout and OIDC secret loading each have one minute. Delivery has two
-    # minutes so curl's retry envelope retains shell headroom, and the parent
-    # reserves one additional minute of runner headroom.
+    # Checkout and delivery are bounded separately, with runner headroom.
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         timeout-minutes: 1
-      - name: Load required iLert integration secret from Infisical
-        uses: Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db # v1.0.17
-        timeout-minutes: 1
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
-          secret-name: ILERT_INTEGRATION_KEY
       - name: Send ilert event
         uses: ./.github/actions/ilert-event
+        env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
         timeout-minutes: 2
         with:
           event-type: ALERT
@@ -895,8 +865,7 @@ jobs:
                 || 'Operator-requested test alert; production checks passed. Run log:' }}
             ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
           # A production failure has no successful notification outcome until
-          # iLert accepts its alert. OIDC or Infisical failure therefore fails
-          # this job visibly instead of turning paging into a no-op.
+          # iLert accepts its alert. A missing repository secret fails this job.
           require-delivery: true
 
   # Notification can fail after iLert accepts the test alert. Wait for notify
@@ -907,27 +876,16 @@ jobs:
     if: ${{ always() && needs.deployment-trust.outputs.trusted == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.test_alert == true && needs.smoke.result == 'success' && needs.release-recovery.result == 'success' }}
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
-    # Checkout and OIDC secret loading each have one minute. Delivery has two
-    # minutes, with one additional minute of runner headroom.
+    # Checkout and delivery are bounded separately, with runner headroom.
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         timeout-minutes: 1
-      - name: Load required iLert integration secret from Infisical
-        uses: Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db # v1.0.17
-        timeout-minutes: 1
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
-          secret-name: ILERT_INTEGRATION_KEY
       - name: Resolve ilert test alert
         uses: ./.github/actions/ilert-event
+        env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
         timeout-minutes: 2
         with:
           event-type: RESOLVE
@@ -941,7 +899,6 @@ jobs:
     if: ${{ always() && needs.deployment-trust.outputs.trusted == 'true' && (needs.release-recovery.outputs.clear == 'true' || (github.event_name == 'workflow_run' && needs.deployment-trust.outputs.conclusion == 'success')) && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
     # Every step is independently bounded. The parent reserves one additional
     # minute beyond their combined budgets for runner and shell overhead.
@@ -961,19 +918,10 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: bun scripts/run-release-migrations.ts --verify-clear
-      - name: Load iLert integration secret from Infisical
-        uses: Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db # v1.0.17
-        timeout-minutes: 1
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
-          secret-name: ILERT_INTEGRATION_KEY
       - name: Resolve ilert release recovery alert
         uses: ./.github/actions/ilert-event
+        env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
         timeout-minutes: 2
         with:
           event-type: RESOLVE
@@ -991,28 +939,30 @@ jobs:
     if: ${{ needs.deployment-trust.outputs.trusted == 'true' && needs.smoke.result == 'success' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') && (github.event_name != 'workflow_dispatch' || inputs.reconcile_alert_stream != true) && inputs.test_alert != true }}
     permissions:
       contents: read
-      id-token: write
+      actions: read
     runs-on: ubuntu-latest
-    # Checkout and OIDC secret loading each have one minute. Delivery has two
-    # minutes so curl's retry envelope retains shell headroom, and the parent
-    # reserves one additional minute of runner headroom.
+    # Checkout, previous-run lookup, and delivery are bounded separately.
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         timeout-minutes: 1
-      - name: Load iLert integration secret from Infisical
-        uses: Infisical/secrets-action@6cd3f7c0e4cc0d2395ee4ef414eb6eeb5d3e73db # v1.0.17
+      - name: Check whether the previous run failed
+        id: previous
         timeout-minutes: 1
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
-          secret-name: ILERT_INTEGRATION_KEY
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          previous="$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/production-monitor.yml/runs?status=completed&per_page=5" \
+            --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})][0].conclusion // \"none\"")"
+          echo "conclusion=${previous}" >> "$GITHUB_OUTPUT"
+          echo "Previous completed run conclusion: ${previous}"
       - name: Resolve ilert alert
+        if: ${{ steps.previous.outputs.conclusion == 'failure' }}
         uses: ./.github/actions/ilert-event
+        env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
         timeout-minutes: 2
         with:
           event-type: RESOLVE
