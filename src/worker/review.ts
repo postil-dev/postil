@@ -17,8 +17,8 @@ import {
   providerModeMatchesRepositoryAccess,
 } from "@/lib/private-repository-entitlement";
 import { getSealingKey, unseal } from "@/lib/crypto/seal";
-import { captureDiagnosticBestEffort, diagnosticGeneration } from "@/lib/diagnostic-archive";
-import { getDb, getPool, schema, type Database } from "@/lib/db";
+import { captureDiagnosticBestEffort, diagnosticGeneration, recordDiagnosticFailure } from "@/lib/diagnostic-archive";
+import { getDb, getDiagnosticPool, getPool, schema, type Database } from "@/lib/db";
 import {
   hostedInferenceAvailable,
   hostedInferenceEnabled,
@@ -1002,6 +1002,13 @@ export async function resumeStagedReviewCompletion(input: {
     void import("@/worker/runner").then(({ triggerQueueDrain }) =>
       triggerQueueDrain("gate-state-sync"),
     );
+    if (installation.orgId != null) {
+      const generation = await diagnosticGeneration(installation.orgId).catch(() => null);
+      if (generation != null) await captureTerminalReviewEvidence({
+        organizationId: installation.orgId, githubRepositoryId: payload.githubRepoId,
+        reviewId: stagedReview.id, reviewPublicId: stagedReview.publicId, generation,
+      });
+    }
     console.log(`review publication recovery ${stagedReview.id} completed`);
     return true;
   } catch (error) {
@@ -1011,6 +1018,34 @@ export async function resumeStagedReviewCompletion(input: {
       redactSecrets(error),
       reconciliationStartedAt,
     );
+  }
+}
+
+async function captureTerminalReviewEvidence(identity: {
+  organizationId: number; githubRepositoryId: number; reviewId: number;
+  reviewPublicId: string; generation: number;
+}): Promise<void> {
+  let failedKind: "review_outcome" | "review_log" = "review_outcome";
+  try {
+    const archive = getDiagnosticPool();
+    const terminal = await archive.query({
+      text: `SELECT status,envelope,error_message,finished_at FROM reviews
+        WHERE id=$1 AND status IN ('completed','failed')`,
+      values: [identity.reviewId],
+    });
+    if (terminal.rowCount !== 1) return;
+    await captureDiagnosticBestEffort(identity, "review_outcome",
+      `${identity.reviewId}:terminal`, terminal.rows[0]);
+    failedKind = "review_log";
+    const logs = await archive.query({
+      text: `SELECT seq,line,at FROM review_logs WHERE review_id=$1
+        ORDER BY seq DESC LIMIT 64`,
+      values: [identity.reviewId],
+    });
+    await captureDiagnosticBestEffort(identity, "review_log",
+      `${identity.reviewId}:terminal-logs`, { lines: logs.rows.reverse() });
+  } catch {
+    await recordDiagnosticFailure(identity, failedKind);
   }
 }
 
@@ -1385,12 +1420,15 @@ export async function runReviewJob(
   let largeReviewProxy: LargeReviewProviderProxy | undefined;
   const diagnosticEpoch = installation.orgId == null
     ? null : await diagnosticGeneration(installation.orgId).catch(() => null);
+  const pendingCaptures = new Set<Promise<void>>();
   const capture = (kind: Parameters<typeof captureDiagnosticBestEffort>[1],
     sequence: string, content: unknown) => {
     if (diagnosticEpoch == null || installation.orgId == null) return;
-    void captureDiagnosticBestEffort({ organizationId: installation.orgId,
+    const pending = captureDiagnosticBestEffort({ organizationId: installation.orgId,
       githubRepositoryId: payload.githubRepoId, reviewId, reviewPublicId: publicId,
       generation: diagnosticEpoch }, kind, sequence, content);
+    pendingCaptures.add(pending);
+    void pending.finally(() => pendingCaptures.delete(pending));
   };
   const leaseAbortController = new AbortController();
   const reviewSignal = signal
@@ -2318,6 +2356,12 @@ export async function runReviewJob(
         () => undefined,
       );
     await reviewLog.close();
+    if (diagnosticEpoch != null) {
+      await Promise.allSettled([...pendingCaptures]);
+      await captureTerminalReviewEvidence({ organizationId: installation.orgId!,
+        githubRepositoryId: payload.githubRepoId, reviewId, reviewPublicId: publicId,
+        generation: diagnosticEpoch });
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-import { getPool } from "@/lib/db";
+import { getDiagnosticPool, getPool } from "@/lib/db";
 import { getSealingKey, seal, unseal } from "@/lib/crypto/seal";
 import { redactSecrets } from "@/lib/redact";
 import type { Pool, QueryConfig } from "pg";
@@ -51,7 +51,7 @@ export async function captureDiagnostic(
   kind: DiagnosticKind,
   sequence: string,
   content: unknown,
-  pool: Pick<Pool, "query"> = getPool(),
+  pool: Pick<Pool, "query"> = getDiagnosticPool(),
 ): Promise<boolean> {
   if (!validId(identity.organizationId) ||
       !validId(identity.githubRepositoryId) || sequence.length > 180 || !sequence) return false;
@@ -100,23 +100,27 @@ export async function captureDiagnostic(
 /** Capture failures are content-free and never alter publication. */
 export async function captureDiagnosticBestEffort(
   identity: DiagnosticIdentity, kind: DiagnosticKind, sequence: string, content: unknown,
-  pool: Pick<Pool, "query"> = getPool(),
+  pool?: Pick<Pool, "query">,
 ): Promise<void> {
   try {
-    await captureDiagnostic(identity, kind, sequence, content, pool);
+    await captureDiagnostic(identity, kind, sequence, content, pool ?? getDiagnosticPool());
   } catch {
-    try {
-      await pool.query({
-        text:
-        `INSERT INTO diagnostic_archive_failures (organization_id, review_id, kind, failure_code)
-         VALUES ($1,$2,$3,'capture_failed')`,
-        values: [identity.organizationId, identity.reviewId ?? null, kind],
-        query_timeout: 1500,
-      } as QueryConfig);
-    } catch {
-      console.error("diagnostic archive capture failed", { organizationId: identity.organizationId,
-        reviewId: identity.reviewId ?? null, kind });
-    }
+    await recordDiagnosticFailure(identity, kind, pool);
+  }
+}
+
+export async function recordDiagnosticFailure(identity: DiagnosticIdentity, kind: DiagnosticKind,
+  pool?: Pick<Pool, "query">): Promise<void> {
+  try {
+    await (pool ?? getDiagnosticPool()).query({
+      text: `INSERT INTO diagnostic_archive_failures (organization_id, review_id, kind, failure_code)
+        VALUES ($1,$2,$3,'capture_failed')`,
+      values: [identity.organizationId, identity.reviewId ?? null, kind],
+      query_timeout: 1500,
+    } as QueryConfig);
+  } catch {
+    console.error("diagnostic archive capture failed", { organizationId: identity.organizationId,
+      reviewId: identity.reviewId ?? null, kind });
   }
 }
 
@@ -188,9 +192,9 @@ export async function revokeDiagnosticConsent(organizationId: number, githubOrga
 }
 
 export async function diagnosticGeneration(organizationId: number,
-  pool: Pick<Pool, "query"> = getPool()): Promise<number | null> {
+  pool?: Pick<Pool, "query">): Promise<number | null> {
   if (!validId(organizationId)) return null;
-  const result = await pool.query<{ generation: string }>({
+  const result = await (pool ?? getDiagnosticPool()).query<{ generation: string }>({
     text: `SELECT c.generation FROM diagnostic_archive_consents c JOIN organizations o
        ON o.id=c.organization_id AND o.github_org_id=c.github_organization_id
      WHERE c.organization_id=$1 AND c.enabled AND c.retention_days=90`,
@@ -203,7 +207,7 @@ export async function diagnosticGeneration(organizationId: number,
 export async function backfillDiagnosticPage(
   organizationId: number, githubOrganizationId: number,
   source: "reviews" | "logs" | "feedback_jobs", afterId = 0, limit = 32,
-  pool: Pick<Pool, "query"> = getPool(),
+  pool: Pick<Pool, "query"> = getDiagnosticPool(),
 ): Promise<{ nextCursor: number; scanned: number; captured: number }> {
   if (!validId(organizationId) || !validId(githubOrganizationId) ||
       !Number.isSafeInteger(afterId) || afterId < 0 ||
@@ -241,7 +245,7 @@ export async function backfillDiagnosticPage(
          'lastError',j.last_error,'status',j.status) AS content
        FROM jobs j JOIN repositories r ON j.payload->>'githubRepoId'=r.github_repo_id::text
        JOIN installations i ON i.id=r.installation_id
-       WHERE j.kind='review-feedback' AND j.id>$2 AND j.created_at>now()-interval '90 days'
+       WHERE j.kind IN ('review','review-feedback') AND j.id>$2 AND j.created_at>now()-interval '90 days'
          AND i.org_id=$1 AND j.payload->>'sourceOrgId'=$1::text
          AND (j.payload ? 'reviewFeedback' OR
            j.payload->'_postilCoalescedReviewPayload' ? 'reviewFeedback')
@@ -263,7 +267,7 @@ export async function backfillDiagnosticPage(
 }
 
 /** The caller schedules this periodically. Expired rows are invisible to reads even before sweep. */
-export async function expireDiagnostics(pool: Pick<Pool, "query"> = getPool()): Promise<number> {
+export async function expireDiagnostics(pool: Pick<Pool, "query"> = getDiagnosticPool()): Promise<number> {
   const result = await pool.query({
     text: `DELETE FROM diagnostic_archive_artifacts WHERE id IN
        (SELECT id FROM diagnostic_archive_artifacts WHERE expires_at<=now() ORDER BY id LIMIT 500)`,

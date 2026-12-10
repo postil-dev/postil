@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Pool } from "pg";
 import { createEphemeralDatabase, type EphemeralDatabase } from "./ephemeral-database";
+import { closeDb, getPool } from "@/lib/db";
+import { enqueueReviewJobOnce } from "@/lib/queue";
 import { captureDiagnostic, diagnosticMetadata, enableDiagnosticConsent,
   expireDiagnostics, readDiagnosticPage, revokeDiagnosticConsent, diagnosticGeneration,
   backfillDiagnosticPage } from "@/lib/diagnostic-archive";
@@ -12,12 +14,14 @@ let secondOrg: number;
 let reviewId: number;
 let reviewPublicId: string;
 let repositoryId: number;
+let installationId: number;
 const githubOrg = 910001;
 const githubRepo = 920001;
 const identity = () => ({ organizationId: firstOrg, githubRepositoryId: githubRepo, reviewId, reviewPublicId });
 
 beforeAll(async () => {
   database = await createEphemeralDatabase("diagnostic_archive");
+  process.env.DATABASE_URL = database.url;
   pool = database.pool;
   const orgs = await pool.query<{ id: string }>(
     `INSERT INTO organizations (slug,name,github_org_id) VALUES
@@ -30,6 +34,7 @@ beforeAll(async () => {
     `INSERT INTO installations (github_installation_id,org_id,account_type,account_login)
      VALUES (900001,$1,'Organization','fictional-review-org') RETURNING id`, [firstOrg],
   );
+  installationId = Number(installation.rows[0]!.id);
   await pool.query(
     `INSERT INTO repositories (installation_id,github_repo_id,full_name,private,enabled)
      VALUES ($1,$2,'fictional-review-org/sample',false,true) RETURNING id`, [installation.rows[0]!.id, githubRepo],
@@ -45,7 +50,7 @@ beforeAll(async () => {
   reviewPublicId = review.rows[0]!.public_id;
   process.env.POSTIL_SEALING_KEY ??= "00".repeat(32);
 });
-afterAll(async () => { if (database) await database.drop(); });
+afterAll(async () => { await closeDb(); if (database) await database.drop(); });
 
 describe("scoped diagnostic archive", () => {
   test("consent, tenant fence, all classes, redaction, and 90-day expiry", async () => {
@@ -56,6 +61,22 @@ describe("scoped diagnostic archive", () => {
     expect(await captureDiagnostic({ ...identity(), reviewPublicId: "00000000-0000-0000-0000-000000000001" }, "review_input", "foreign-public", "x", pool)).toBe(false);
     const oldGeneration = await diagnosticGeneration(firstOrg, pool);
     expect(oldGeneration).toBe(1);
+    const archiveLocker = await pool.connect();
+    try {
+      await archiveLocker.query("BEGIN");
+      await archiveLocker.query("UPDATE diagnostic_archive_consents SET changed_at=changed_at WHERE organization_id=$1", [firstOrg]);
+      const started = Date.now();
+      await expect(captureDiagnostic(identity(), "provider_request", "locked", { text: "example" }))
+        .rejects.toMatchObject({ code: "55P03" });
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect((await getPool().query("SELECT 1 AS ready")).rows[0].ready).toBe(1);
+      const blocked = await pool.query<{ count: string }>(
+        `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%diagnostic_archive_artifacts%'`);
+      expect(Number(blocked.rows[0]!.count)).toBe(0);
+    } finally {
+      await archiveLocker.query("ROLLBACK");
+      archiveLocker.release();
+    }
     expect(await captureDiagnostic({ ...identity(), organizationId: secondOrg }, "provider_request", "wrong", "x", pool)).toBe(false);
     expect(await captureDiagnostic({ ...identity(), githubRepositoryId: githubRepo + 1 }, "provider_request", "wrong", "x", pool)).toBe(false);
     const kinds = ["review_input", "provider_request", "provider_response", "provider_error",
@@ -112,10 +133,24 @@ describe("scoped diagnostic archive", () => {
     await pool.query(`INSERT INTO jobs (kind,payload,status,created_at)
       VALUES ('review-feedback',$1,'done',now()-interval '1 day')`,
       [JSON.stringify({ sourceOrgId: firstOrg, githubRepoId: githubRepo,
-        reviewFeedback: { threads: [{ comments: [{ body: "example reply" }] }] },
-        _postilCoalescedReviewPayload: {
-          reviewFeedback: { threads: [{ comments: [{ body: "later reply" }] }] },
-        } })]);
+        reviewFeedback: { threads: [{ comments: [{ body: "example reply" }] }] } })]);
+    await pool.query("UPDATE review_feedback_control SET mode='enabled' WHERE id=1");
+    const ordinary = { installationId: 900001, sourceInstallationId: installationId,
+      sourceOrgId: firstOrg, githubRepoId: githubRepo, repoFullName: "fictional-review-org/sample",
+      prNumber: 3, headSha: "a".repeat(40), baseSha: "b".repeat(40) };
+    const ordinaryJobId = await enqueueReviewJobOnce(pool, ordinary);
+    await pool.query("UPDATE jobs SET status='running',locked_by='archive-test',locked_at=now() WHERE id=$1", [ordinaryJobId]);
+    const feedback = { version: 1 as const, repository: ordinary.repoFullName,
+      prNumber: ordinary.prNumber, headSha: ordinary.headSha,
+      threads: [{ findingId: "example", rootCommentId: 101, resolved: false,
+        comments: [{ commentId: 102, author: { id: 51, login: "maintainer" },
+          body: "later reply", updatedAt: "2026-09-01T12:00:00Z" }] }] };
+    expect(await enqueueReviewJobOnce(pool, { ...ordinary, reviewFeedback: feedback })).toBe(ordinaryJobId);
+    const active = (await pool.query("SELECT kind,status,payload FROM jobs WHERE id=$1", [ordinaryJobId])).rows[0];
+    expect(active.kind).toBe("review");
+    expect(active.status).toBe("running");
+    expect(active.payload._postilCoalescedReviewPayload.reviewFeedback.threads[0].comments[0].body)
+      .toBe("later reply");
     const oldReview = await pool.query<{ id: string }>(`INSERT INTO reviews
       (repository_id,source_org_id,source_github_repo_id,pr_number,head_sha,base_sha,status,finished_at)
       VALUES ($1,$2,$3,2,'old-head','old-base','failed',now()-interval '100 days') RETURNING id`,
@@ -128,8 +163,8 @@ describe("scoped diagnostic archive", () => {
         reviewFeedback: { threads: [{ comments: [{ body: "old reply" }] }] } })]);
     for (const source of ["reviews", "logs", "feedback_jobs"] as const) {
       const batch = await backfillDiagnosticPage(firstOrg, githubOrg, source, 0, 32, pool);
-      expect(batch.scanned).toBe(1);
-      expect(batch.captured).toBe(1);
+      expect(batch.scanned).toBe(source === "feedback_jobs" ? 2 : 1);
+      expect(batch.captured).toBe(source === "feedback_jobs" ? 2 : 1);
       expect((await backfillDiagnosticPage(firstOrg, githubOrg, source, 0, 32, pool)).captured).toBe(0);
     }
     const historical = await pool.query<{ days: string }>(
@@ -139,12 +174,12 @@ describe("scoped diagnostic archive", () => {
     const activePage = await readDiagnosticPage(firstOrg, 0, 32, pool);
     expect(JSON.stringify(activePage)).toContain("later reply");
     await pool.query(`DELETE FROM repositories WHERE github_repo_id=$1`, [githubRepo]);
-    expect((await readDiagnosticPage(firstOrg, 0, 32, pool)).length).toBe(3);
+    expect((await readDiagnosticPage(firstOrg, 0, 32, pool)).length).toBe(4);
     expect(await captureDiagnostic(identity(), "provider_request", "stale-worker", "x", pool)).toBe(false);
     await pool.query(`UPDATE diagnostic_archive_consents SET enabled=false WHERE organization_id=$1`, [firstOrg]);
     expect(await readDiagnosticPage(firstOrg, 0, 32, pool)).toEqual([]);
     expect(await captureDiagnostic(identity(), "provider_request", "after-revoke", "x", pool)).toBe(false);
     await pool.query(`UPDATE diagnostic_archive_artifacts SET expires_at=now()-interval '1 day' WHERE organization_id=$1`, [firstOrg]);
-    expect(await expireDiagnostics(pool)).toBe(11);
+    expect(await expireDiagnostics(pool)).toBe(12);
   });
 });

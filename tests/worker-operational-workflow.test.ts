@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drizzle } from "drizzle-orm/node-postgres";
+import { unseal } from "@/lib/crypto/seal";
 import { createLocalGitHubServer } from "../scripts/run-review-locally";
 import { calculateUsageCostMicrosForModel } from "@/lib/billing-credits";
 import { enableDiagnosticConsent } from "@/lib/diagnostic-archive";
@@ -165,17 +166,21 @@ describeDb("operational recovery through the worker and CLI", () => {
         const completed = (await q.query("SELECT id,status,envelope,advisory_check_run_id FROM reviews WHERE id=$1", [finalJob.payload.recoveryReviewId])).rows[0];
         expect(completed.status).toBe("completed");
         expect(completed.envelope.findings).toEqual([]);
-        let capturedRows: Array<{ kind: string; review_id: string }> = [];
-        for (let attempt = 0; attempt < 20; attempt++) {
-          capturedRows = (await q.query<{ kind: string; review_id: string }>(
-            "SELECT kind,review_id FROM diagnostic_archive_artifacts WHERE review_id IN ($1,$2)",
-            [failed.id, completed.id])).rows;
-          if (capturedRows.some((row) => row.kind === "provider_response" && String(row.review_id) === String(completed.id)) &&
-              capturedRows.some((row) => row.kind === "provider_error" && String(row.review_id) === String(failed.id))) break;
-          await Bun.sleep(50);
-        }
+        const capturedRows = (await q.query<{ kind: string; review_id: string; sequence: string; ciphertext: Buffer }>(
+          "SELECT kind,review_id,sequence,ciphertext FROM diagnostic_archive_artifacts WHERE review_id IN ($1,$2)",
+          [failed.id, completed.id])).rows;
         expect(capturedRows.some((row) => row.kind === "provider_response" && String(row.review_id) === String(completed.id))).toBe(true);
         expect(capturedRows.some((row) => row.kind === "provider_error" && String(row.review_id) === String(failed.id))).toBe(true);
+        for (const [id, status] of [[failed.id, "failed"], [completed.id, "completed"]] as const) {
+          const terminal = capturedRows.find((row) => String(row.review_id) === String(id) && row.sequence === `${id}:terminal`);
+          expect(terminal?.kind).toBe("review_outcome");
+          expect(JSON.parse(unseal(terminal!.ciphertext, sealingKey)).status).toBe(status);
+          const log = capturedRows.find((row) => String(row.review_id) === String(id) && row.sequence === `${id}:terminal-logs`);
+          expect(log?.kind).toBe("review_log");
+          const lines = JSON.parse(unseal(log!.ciphertext, sealingKey)).lines;
+          const finalLine = (await q.query("SELECT line FROM review_logs WHERE review_id=$1 ORDER BY seq DESC LIMIT 1", [id])).rows[0].line;
+          expect(lines.at(-1).line).toBe(finalLine);
+        }
         expect(String(completed.id)).not.toBe(String(failed.id));
         const usage = (await q.query("SELECT review_id,cost_micros::int AS cost_micros,billing_scope FROM usage_events WHERE review_id IN ($1,$2) ORDER BY review_id", [failed.id, completed.id])).rows;
         expect(usage).toEqual([
@@ -429,6 +434,18 @@ describeDb("operational recovery through the worker and CLI", () => {
         expect(review.envelope.usage).toEqual(scenario === "capacity-empty-usage"
           ? { promptTokens: 0, completionTokens: 0 }
           : { promptTokens: 10, completionTokens: 5 });
+        if (capacityOnly) {
+          const artifacts = (await q.query<{ sequence: string; ciphertext: Buffer }>(
+            "SELECT sequence,ciphertext FROM diagnostic_archive_artifacts WHERE review_id=$1", [review.id])).rows;
+          const outcome = artifacts.find((row) => row.sequence === `${review.id}:terminal`);
+          const archived = JSON.parse(unseal(outcome!.ciphertext, sealingKey));
+          expect(archived.status).toBe("failed");
+          expect(archived.envelope.findings[0].title).toBe("Retained partial finding");
+          const log = artifacts.find((row) => row.sequence === `${review.id}:terminal-logs`);
+          const lines = JSON.parse(unseal(log!.ciphertext, sealingKey)).lines;
+          const finalLine = (await q.query("SELECT line FROM review_logs WHERE review_id=$1 ORDER BY seq DESC LIMIT 1", [review.id])).rows[0].line;
+          expect(lines.at(-1).line).toBe(finalLine);
+        }
         for (const id of [Number(review.advisory_check_run_id), Number(review.gate_check_run_id)]) {
           const completions = github.events.filter((event) => event.type === "check-completed" && event.id === id);
           expect(completions.at(-1)).toMatchObject({ conclusion: "failure" });
@@ -501,6 +518,39 @@ describeDb("operational recovery through the worker and CLI", () => {
     } finally {
       await locker.query("COMMIT");
       locker.release();
+      github.stop();
+      upstream.stop(true);
+    }
+  }, 30_000);
+
+  test("pre-CLI failure archives the persisted terminal state and final log before job return", async () => {
+    const prNumber = 81;
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0,
+      fetch: () => Response.json({ choices: [{ message: { content: "unused" } }] }) });
+    const github = configureWorkflow(prNumber, upstream.port!);
+    const originalBin = process.env.POSTIL_BIN;
+    process.env.POSTIL_BIN = join(directory, "missing-postil-cli");
+    const q = fixture.pool;
+    try {
+      const jobId = await enqueueJob(q, "review", workflowPayload(prNumber));
+      const claimed = await claimJob(q, "pre-cli-worker", ["review"]);
+      expect(claimed?.id).toBe(jobId);
+      await runClaimedJob(claimed!, "pre-cli-worker");
+      const review = (await q.query("SELECT id,status FROM reviews WHERE repository_id=$1 AND pr_number=$2 ORDER BY id DESC LIMIT 1",
+        [repositoryId, prNumber])).rows[0];
+      expect(review.status).toBe("failed");
+      const artifacts = (await q.query<{ kind: string; sequence: string; ciphertext: Buffer }>(
+        "SELECT kind,sequence,ciphertext FROM diagnostic_archive_artifacts WHERE review_id=$1", [review.id])).rows;
+      const outcome = artifacts.find((row) => row.sequence === `${review.id}:terminal`);
+      expect(JSON.parse(unseal(outcome!.ciphertext, sealingKey)).status).toBe("failed");
+      const log = artifacts.find((row) => row.sequence === `${review.id}:terminal-logs`);
+      const lines = JSON.parse(unseal(log!.ciphertext, sealingKey)).lines;
+      const finalLine = (await q.query("SELECT line FROM review_logs WHERE review_id=$1 ORDER BY seq DESC LIMIT 1", [review.id])).rows[0].line;
+      expect(lines.at(-1).line).toBe(finalLine);
+      expect(github.events.some((event) => event.type === "check-completed" && event.conclusion === "failure")).toBe(true);
+    } finally {
+      if (originalBin === undefined) delete process.env.POSTIL_BIN;
+      else process.env.POSTIL_BIN = originalBin;
       github.stop();
       upstream.stop(true);
     }
