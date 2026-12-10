@@ -45,6 +45,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   deploy:
@@ -388,6 +389,46 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           SOURCE_RELEASE_SHA: ${{ steps.source-fleet.outputs.release-sha }}
+      - name: Resolve a built target to an immutable image before fleet admission
+        id: build-target
+        if: ${{ inputs.target_image == '' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          label="postil-recovery-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ ! "${label}" =~ ^postil-recovery-[1-9][0-9]*-[1-9][0-9]*$ ]]; then
+            echo "::error::The build image label is invalid."
+            exit 1
+          fi
+          if ! timeout 540s flyctl deploy --remote-only --build-only --push \
+            --image-label "${label}" \
+            --build-arg POSTIL_CLI_REV="${POSTIL_CLI_TAG}" \
+            --build-arg POSTIL_RELEASE_SHA="${TARGET_RELEASE_SHA}" \
+            --build-arg POSTIL_COMPATIBLE_SOURCE_RELEASE_SHA="${SOURCE_RELEASE_SHA}" \
+            --build-arg POSTIL_RELEASE_PROTOCOL=additive-publication-hosted-v1 \
+            --build-arg POSTIL_MANAGED_RELEASE=1 \
+            --build-arg POSTIL_DEPLOY_SOURCE_TYPECHECKED=1 \
+            --build-arg NEXT_PUBLIC_POSTHOG_HOST="${NEXT_PUBLIC_POSTHOG_HOST:-https://eu.i.posthog.com}" \
+            > "${RUNNER_TEMP}/postil-build.log" 2>&1; then
+            echo "::error::The image build failed before fleet admission."
+            exit 1
+          fi
+          # Bind only the exact pushed label's single registry digest. Build
+          # layer hashes and another image's push record cannot enter the manifest.
+          mapfile -t digests < <(sed -nE \
+            "s/^${label}: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\\1/p" \
+            "${RUNNER_TEMP}/postil-build.log")
+          if [[ "${#digests[@]}" -ne 1 ]]; then
+            echo "::error::The built target image could not be bound to an immutable digest."
+            exit 1
+          fi
+          immutable="registry.fly.io/postil-web@${digests[0]}"
+          echo "TARGET_IMAGE=${immutable}" >> "${GITHUB_ENV}"
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          SOURCE_RELEASE_SHA: ${{ steps.source-fleet.outputs.release-sha }}
+          NEXT_PUBLIC_POSTHOG_HOST: ${{ vars.NEXT_PUBLIC_POSTHOG_HOST }}
+          NO_COLOR: "1"
       - name: Stage feedback compatibility mode
         id: stage-feedback
         timeout-minutes: 2
@@ -503,6 +544,26 @@ jobs:
           echo "volume-id=${volume_id}" >> "${GITHUB_OUTPUT}"
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      - name: Capture metadata-only fleet recovery manifest
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          timeout 30s bash -c 'source scripts/select-deploy-machines.sh; read_deploy_machines >/dev/null'
+          bun scripts/restore-managed-fleet.ts capture
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      - name: Persist fleet recovery manifest before replacement
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: postil-fleet-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/manifest.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Read back exact persisted fleet recovery manifest
+        timeout-minutes: 2
+        run: bun scripts/restore-managed-fleet.ts validate
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Deploy first web and worker
         id: deploy
         timeout-minutes: 10
@@ -848,213 +909,10 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
       - name: Roll back an incomplete managed replacement
         id: rollback
-        if: ${{ always() && steps.source-fleet.outcome == 'success' && steps.secret-contract.outcome == 'success' && steps.deploy.outputs.attempted == 'true' && (steps.deploy.outcome == 'failure' || steps.first-proof.outcome == 'failure' || steps.hosted-acceptance.outcome == 'failure' || steps.deploy-peers.outcome == 'failure' || steps.verify.outcome == 'failure' || steps.activate.outcome == 'failure') }}
+        if: ${{ always() && !cancelled() && steps.source-fleet.outcome == 'success' && steps.secret-contract.outcome == 'success' && steps.deploy.outputs.attempted == 'true' && (steps.deploy.outcome == 'failure' || steps.first-proof.outcome == 'failure' || steps.hosted-acceptance.outcome == 'failure' || steps.deploy-peers.outcome == 'failure' || steps.verify.outcome == 'failure' || steps.activate.outcome == 'failure') }}
         timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          source scripts/probe-managed-runtime.sh
-          # This same job is the sole recovery writer while it holds fly-deploy.
-          if [[ ! "${ROLLBACK_TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ || "${ROLLBACK_TARGET_SHA}" != "${TARGET_RELEASE_SHA}" ||
-                ! "${ROLLBACK_DEADLINE_EPOCH:-}" =~ ^[1-9][0-9]{9}$ ]]; then
-            echo "::error::An exact runtime target and workflow recovery deadline are required."
-            exit 1
-          fi
-          now=$(date -u +%s)
-          if [[ ! "$now" =~ ^[1-9][0-9]{9}$ ]] || (( ROLLBACK_DEADLINE_EPOCH - now < 900 )); then
-            echo "::error::The rollback deadline leaves insufficient time for the bounded release sequence."
-            exit 1
-          fi
-          [[ "${SOURCE_IMAGE}" =~ ^registry\.fly\.io/postil-web@sha256:[0-9a-f]{64}$ ]]
-          verify_source_secrets() {
-            local fly_secrets
-            fly_secrets=$(flyctl secrets list --app postil-web --json) || return 1
-            if ! jq -e --slurpfile source "${RUNNER_TEMP}/postil-source-secrets.json" '
-              (map({name, digest, status}) | sort_by(.name)) as $observed |
-              ($observed | map({name, digest})) ==
-                ($source[0] | map({name, digest})) and
-              all($observed[]; . as $secret |
-                any($source[0][]; .name == $secret.name and
-                  (.status == $secret.status or
-                    (.name == "POSTIL_REVIEW_FEEDBACK_ENABLED" and
-                     .status == "Staged" and
-                     ($secret.status == "Partial" or $secret.status == "Deployed")))))
-            ' <<<"${fly_secrets}" >/dev/null; then
-              echo "::error::Fly secret metadata changed beyond the approved staged flag transition; rollback stopped."
-              return 1
-            fi
-          }
-          verify_source_secrets
-          source scripts/select-deploy-machines.sh
-          machines=$(read_deploy_machines rollback)
-          # flyctl generates release identity, client-version, and builder metadata.
-          # All runtime configuration, including environment and mounts, must
-          # retain the original source values throughout this content rollout.
-          if ! jq -e --slurpfile source "${RUNNER_TEMP}/postil-source-machines.json" '
-            def runtime_config: .config | del(.image,
-              .metadata.fly_release_id, .metadata.fly_release_version, .metadata.fly_flyctl_version,
-              .metadata.fly_builder_id);
-            [.[] | select(
-              .config.metadata.fly_process_group == "web" or
-              .config.metadata.fly_process_group == "worker" or
-              .config.metadata.fly_process_group == "monitor"
-            )] as $managed |
-            ([$managed[].id] | sort) == ([$source[0][].id] | sort) and
-            all($managed[]; . as $machine |
-              any($source[0][];
-                .id == $machine.id and .region == $machine.region and
-                runtime_config == ($machine | runtime_config)))
-          ' <<<"${machines}" >/dev/null; then
-            echo "::error::Rollback requires the captured machine identities and original source configuration."
-            exit 1
-          fi
-          select_recovery_machine() {
-            jq -r --arg image "${SOURCE_IMAGE}" '
-              def healthy: .state == "started" and .host_status == "ok" and
-                all(.checks[]?; .status == "passing");
-              map(select((healthy | not) or
-                (.image_ref.registry + "/" + .image_ref.repository + "@" + .image_ref.digest) != $image)) |
-              sort_by([(if healthy then 1 else 0 end), .config.metadata.fly_process_group, .id]) |
-              .[0].id // empty
-            '
-          }
-          umask 077
-          # Health can change during restoration. Select from each fresh read,
-          # restoring unhealthy members before restarting any healthy peer.
-          for ((attempt = 0; attempt < 15; attempt++)); do
-            current_machines=$(read_deploy_machines rollback)
-            id=$(select_recovery_machine <<<"${current_machines}")
-            [[ -n "${id}" ]] || break
-            jq -ce --arg id "${id}" '
-              [.[] | select(.id == $id)] |
-              if length == 1 then .[0] else error("captured machine identity is not unique") end
-            ' <<<"${current_machines}" > "${RUNNER_TEMP}/postil-before-update.json"
-            if ! jq -e --slurpfile source "${RUNNER_TEMP}/postil-source-machines.json" --arg id "${id}" '
-              def runtime_config: .config | del(.image,
-                .metadata.fly_release_id, .metadata.fly_release_version, .metadata.fly_flyctl_version,
-                .metadata.fly_builder_id);
-              . as $machine | .id == $id and any($source[0][];
-                .id == $machine.id and .region == $machine.region and
-                runtime_config == ($machine | runtime_config))
-            ' "${RUNNER_TEMP}/postil-before-update.json" >/dev/null; then
-              echo "::error::Machine configuration differs from the original source snapshot; rollback stopped."
-              exit 1
-            fi
-            current_image=$(jq -r '.image_ref.registry + "/" + .image_ref.repository + "@" + .image_ref.digest' "${RUNNER_TEMP}/postil-before-update.json")
-            if [[ "${current_image}" == "${SOURCE_IMAGE}" ]] && jq -e '
-              .state == "started" and .host_status == "ok" and
-              all(.checks[]?; .status == "passing")
-            ' "${RUNNER_TEMP}/postil-before-update.json" >/dev/null; then
-              continue
-            fi
-            if ! release=$(probe_managed_runtime "${id}" \
-              "bun -e 'process.stdout.write(process.env.POSTIL_RELEASE_SHA ?? \"\")'"); then
-              if jq -e '
-                .state == "started" and .host_status == "ok" and
-                all(.checks[]?; .status == "passing")
-              ' "${RUNNER_TEMP}/postil-before-update.json" >/dev/null; then
-                echo "::error::A healthy managed machine did not report its release SHA."
-                exit 1
-              fi
-              release=""
-            elif [[ "${release}" != "${SOURCE_RELEASE_SHA}" && "${release}" != "${TARGET_RELEASE_SHA}" ]]; then
-              echo "::error::Rollback cannot replace a machine outside the captured source and attempted target releases."
-              exit 1
-            fi
-            current_machines=$(read_deploy_machines rollback)
-            # Reconsider delayed failures observed during the runtime probe.
-            next_id=$(select_recovery_machine <<<"${current_machines}")
-            [[ "${next_id}" == "${id}" ]] || continue
-            if ! jq -e --slurpfile source "${RUNNER_TEMP}/postil-source-machines.json" --arg id "${id}" '
-              def runtime_config: .config | del(.image,
-                .metadata.fly_release_id, .metadata.fly_release_version, .metadata.fly_flyctl_version,
-                .metadata.fly_builder_id);
-              def healthy: .state == "started" and .host_status == "ok" and
-                all(.checks[]?; .status == "passing");
-              def managed_group: .config.metadata.fly_process_group;
-              [.[] | select(
-                managed_group == "web" or managed_group == "worker" or managed_group == "monitor"
-              )] as $managed |
-              ($managed | map(select(.id == $id)) | .[0]) as $target |
-              ([$managed[].id] | sort) == ([$source[0][].id] | sort) and
-              all($managed[]; . as $machine |
-                any($source[0][];
-                  .id == $machine.id and .region == $machine.region and
-                  runtime_config == ($machine | runtime_config))) and
-              (if ($target | managed_group) == "monitor" then true else
-                any($managed[];
-                  .id != $id and managed_group == ($target | managed_group) and healthy) or
-                ($target | healthy | not)
-              end)
-            ' <<<"${current_machines}" >/dev/null; then
-              echo "::error::Rollback requires unchanged machine bindings and a healthy same-group peer before updating a healthy machine."
-              exit 1
-            fi
-            verify_source_secrets
-            # Each update retains the machine configuration and attached volume.
-            # Supplying the verified config keeps immutable image identities out
-            # of flyctl's tag-resolution path.
-            umask 077
-            source_config="${RUNNER_TEMP}/postil-restore-config.json"
-            jq --arg image "${SOURCE_IMAGE}" '.config | .image = $image' \
-              "${RUNNER_TEMP}/postil-before-update.json" > "${source_config}"
-            if ! flyctl machine update "${id}" --app postil-web \
-              --machine-config "${source_config}" --wait-timeout 120 --yes >/dev/null 2>&1; then
-              echo "::error::A captured machine could not return to the source image."
-              exit 1
-            fi
-            restored=$(read_deploy_machines rollback | jq -ce --arg id "${id}" '
-              [.[] | select(.id == $id)] |
-              if length == 1 then .[0] else error("restored machine identity is not unique") end
-            ')
-            if ! jq -e --slurpfile source "${RUNNER_TEMP}/postil-source-machines.json" --arg image "${SOURCE_IMAGE}" --arg id "${id}" '
-              def runtime_config: .config | del(.image,
-                .metadata.fly_release_id, .metadata.fly_release_version, .metadata.fly_flyctl_version,
-                .metadata.fly_builder_id);
-              . as $machine | .id == $id and any($source[0][];
-                .id == $machine.id and .region == $machine.region and
-                runtime_config == ($machine | runtime_config)) and
-              (.image_ref.registry + "/" + .image_ref.repository + "@" + .image_ref.digest) == $image and
-              .state == "started" and .host_status == "ok" and
-              all(.checks[]?; .status == "passing")
-            ' <<<"${restored}" >/dev/null; then
-              echo "::error::Rollback changed machine configuration or failed to restore the source image."
-              exit 1
-            fi
-            verify_source_secrets
-          done
-          verify_source_secrets
-          source scripts/select-deploy-machines.sh
-          machines=$(read_deploy_machines rollback)
-          machines=$(jq '[.[] | select(
-            .config.metadata.fly_process_group == "web" or
-            .config.metadata.fly_process_group == "worker" or
-            .config.metadata.fly_process_group == "monitor"
-          ) | .config.image = (.image_ref.registry + "/" + .image_ref.repository + "@" + .image_ref.digest)]' <<<"${machines}")
-          if ! jq -e --arg image "${SOURCE_IMAGE}" 'all(.[];
-            .config.image == $image and .state == "started" and .host_status == "ok" and
-            all(.checks[]?; .status == "passing")
-          )' <<<"${machines}" >/dev/null || ! jq -ce -f scripts/verify-managed-fleet.jq <<<"${machines}" >/dev/null; then
-            echo "::error::The source fleet did not recover to a healthy homogeneous state."
-            exit 1
-          fi
-          while IFS= read -r id; do
-            if ! release=$(probe_managed_runtime "${id}" \
-              "bun -e 'process.stdout.write(process.env.POSTIL_RELEASE_SHA ?? \"\")'"); then
-              echo "::error::A restored machine did not report its release SHA."
-              exit 1
-            fi
-            if [[ "${release}" != "${SOURCE_RELEASE_SHA}" ]]; then
-              echo "::error::The rollback did not restore the exact source release."
-              exit 1
-            fi
-          done < <(jq -r '.[] | select(
-            .config.metadata.fly_platform_version == "v2" and
-            (.config.metadata.fly_process_group == "web" or
-             .config.metadata.fly_process_group == "worker" or
-             .config.metadata.fly_process_group == "monitor")
-          ) | .id' <<<"${machines}")
-          echo "Managed source fleet restored without changing release capabilities."
+        run: bun scripts/restore-managed-fleet.ts same-job
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-          SOURCE_IMAGE: ${{ steps.source-fleet.outputs.image }}
-          SOURCE_RELEASE_SHA: ${{ steps.source-fleet.outputs.release-sha }}
+          GH_TOKEN: ${{ github.token }}
+          METRICS_API_KEY: ${{ secrets.METRICS_API_KEY }}
