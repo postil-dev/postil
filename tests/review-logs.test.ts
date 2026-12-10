@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomBytes } from "node:crypto";
 
 import type { Pool } from "pg";
 
@@ -203,6 +204,28 @@ describeDb("review log persistence", () => {
     await closeDb();
     await db?.drop();
   }, 30_000);
+
+  test("persists the worker release as the first line before observed CLI output", async () => {
+    const previous = process.env.POSTIL_RELEASE_SHA;
+    const release = randomBytes(20).toString("hex");
+    const otherRelease = randomBytes(20).toString("hex");
+    try {
+      process.env.POSTIL_RELEASE_SHA = release;
+      const writer = new ReviewLogWriter(reviewId);
+      writer.line(`postil worker release ${otherRelease}`);
+      await writer.close();
+      const stored = await pool.query("SELECT seq,line FROM review_logs WHERE review_id=$1 ORDER BY seq", [reviewId]);
+      expect(stored.rows).toEqual([
+        { seq: 1, line: `postil worker release ${release}` },
+        { seq: 2, line: `postil worker release ${otherRelease}` },
+      ]);
+      const proof = await pool.query("SELECT EXISTS(SELECT 1 FROM review_logs WHERE review_id=$1 AND seq=1 AND line=$2) AS matches", [reviewId, `postil worker release ${otherRelease}`]);
+      expect(proof.rows[0].matches).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.POSTIL_RELEASE_SHA;
+      else process.env.POSTIL_RELEASE_SHA = previous;
+    }
+  });
 
   test("redacts before batching lines into storage", async () => {
     const secret = "ghs_abcdefghijklmnopqrstuvwxyz123456";
