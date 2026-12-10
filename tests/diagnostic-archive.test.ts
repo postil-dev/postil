@@ -19,6 +19,9 @@ const githubOrg = 910001;
 const githubRepo = 920001;
 const identity = () => ({ organizationId: firstOrg, githubRepositoryId: githubRepo, reviewId, reviewPublicId });
 
+const describeDb = process.env.POSTIL_TEST_DATABASE_URL ? describe : describe.skip;
+
+describeDb("scoped diagnostic archive", () => {
 beforeAll(async () => {
   database = await createEphemeralDatabase("diagnostic_archive");
   process.env.DATABASE_URL = database.url;
@@ -52,7 +55,6 @@ beforeAll(async () => {
 });
 afterAll(async () => { await closeDb(); if (database) await database.drop(); });
 
-describe("scoped diagnostic archive", () => {
   test("consent, tenant fence, all classes, redaction, and 90-day expiry", async () => {
     expect(await captureDiagnostic(identity(), "review_input", "before", { code: "example" }, pool)).toBe(false);
     expect(await enableDiagnosticConsent("fictional-review-org", githubOrg, pool)).toBe(true);

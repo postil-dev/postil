@@ -83,6 +83,7 @@ let delivery:
 mock.module("@/lib/db", () => ({
   getDb: () => fakeDb(),
   getPool: () => ({ query: async () => ({ rowCount: 1, rows: [{ active: true }] }) }),
+  getDiagnosticPool: () => ({ query: async () => ({ rowCount: 0, rows: [] }) }),
   closeDb: async () => undefined,
   schema,
 }));
