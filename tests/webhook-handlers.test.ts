@@ -3051,6 +3051,71 @@ describeDb("webhook handler behaviour", () => {
     expect(state.rows[0]).toMatchObject({ attempt_count: 0, last_error: null });
   });
 
+  test("backs off a terminal job with unavailable publication identity", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    const publicationId = await seedPublishedFinding(repoId);
+    const now = new Date();
+
+    expect(await scheduleFindingFeedbackReconciliationJobs(pool, now)).toBe(1);
+    await pool.query(
+      `UPDATE jobs SET max_attempts = 1
+        WHERE kind = 'finding-feedback-reconciliation'
+          AND payload->>'findingPublicationId' = $1`,
+      [String(publicationId)],
+    );
+    const job = await claimJob(pool, "invalid-feedback-identity", ["finding-feedback-reconciliation"]);
+    expect(job?.payload.findingPublicationId).toBe(publicationId);
+    await runClaimedJob(job!, "invalid-feedback-identity");
+    const afterRun = new Date();
+
+    const state = await pool.query<{
+      attempt_count: number;
+      next_reconcile_at: Date;
+      last_successful_at: Date | null;
+      last_error: string | null;
+      status: string;
+      feedback_count: number;
+    }>(
+      `SELECT reconciliation.attempt_count, reconciliation.next_reconcile_at,
+              reconciliation.last_successful_at, reconciliation.last_error,
+              job.status, (SELECT count(*)::int FROM finding_feedback
+                            WHERE finding_publication_id = $1) AS feedback_count
+         FROM finding_feedback_reconciliations reconciliation
+         JOIN jobs job ON job.payload->>'findingPublicationId' = reconciliation.finding_publication_id::text
+        WHERE reconciliation.finding_publication_id = $1`,
+      [publicationId],
+    );
+    expect(state.rows).toHaveLength(1);
+    expect(state.rows[0]).toMatchObject({
+      attempt_count: 1,
+      last_successful_at: null,
+      status: "failed",
+      feedback_count: 0,
+    });
+    expect(state.rows[0]!.last_error).toContain("identity is unavailable");
+    expect(state.rows[0]!.next_reconcile_at.getTime()).toBeGreaterThanOrEqual(now.getTime() + 5 * 60_000);
+    expect(state.rows[0]!.next_reconcile_at.getTime()).toBeLessThanOrEqual(afterRun.getTime() + 5 * 60_000);
+    expect(await scheduleFindingFeedbackReconciliationJobs(pool, now, now)).toBe(0);
+    expect(await scheduleFindingFeedbackReconciliationJobs(
+      pool, state.rows[0]!.next_reconcile_at, now,
+    )).toBe(1);
+
+    await pool.query(
+      `UPDATE reviews SET status = 'stale'
+        WHERE id = (SELECT review_id FROM finding_publications WHERE id = $1)`,
+      [publicationId],
+    );
+    await expect(reconcileFindingFeedbackReactions(getDb(), publicationId)).resolves.toEqual({ captured: 0 });
+    const staleState = await pool.query<{ attempt_count: number; last_successful_at: Date | null }>(
+      `SELECT attempt_count, last_successful_at FROM finding_feedback_reconciliations
+        WHERE finding_publication_id = $1`,
+      [publicationId],
+    );
+    expect(staleState.rows).toEqual([{ attempt_count: 1, last_successful_at: null }]);
+  });
+
   test("honors a failed reconciliation retry deadline before cutoff catchup", async () => {
     const orgId = await seedOrg();
     const inst = await seedInstallation(orgId, 710);
