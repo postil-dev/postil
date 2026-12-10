@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { runInNewContext } from "node:vm";
-import { remoteReviewProgram } from "../scripts/probe-hosted-release-review";
+import { awaitOwnedHostedReview, remoteReviewProgram } from "../scripts/probe-hosted-release-review";
 
 const head = randomBytes(20).toString("hex");
 const target = randomBytes(20).toString("hex");
@@ -12,18 +12,18 @@ const input = { repository: "postil-dev/postil", pr: 7, head, checkRun: 42,
 const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
 type Observation = {
-  id: number; status: string; finished: boolean; no_error: boolean; cli_match: boolean;
+  id: number; status: string; finished: boolean; no_error: boolean; cli_match: boolean; release_match: boolean;
   public_id: string; advisory: number; gate: number; repository?: string; head?: string;
 };
 const row = (id: number, changes: Partial<Observation> = {}): Observation => ({
-  id, status: "completed", finished: true, no_error: true, cli_match: true,
+  id, status: "completed", finished: true, no_error: true, cli_match: true, release_match: true,
   public_id: publicId, advisory: 201, gate: 202, ...changes,
 });
 
 async function simulate(attempts: readonly (readonly Observation[])[], options: {
   associations?: number; selectedHead?: string; checkHead?: string;
   checkExternalId?: string; previousCount?: number; rerunStatus?: number; advisoryConclusion?: string;
-  pendingPolls?: number;
+  pendingPolls?: number; executingRelease?: string; enforceExecLimit?: boolean;
 } = {}) {
   let now = 1800000000000;
   let rerequests = 0;
@@ -34,6 +34,12 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
   const calls: Array<{ path: string; method: string; signal: boolean }> = [];
   const token = randomBytes(32).toString("hex");
   class Client {
+    constructor(options: { options: string; query_timeout: number }) {
+      expect(options.options).toContain('default_transaction_read_only=on');
+      expect(options.options).toContain('statement_timeout=500ms');
+      expect(options.options).toContain('lock_timeout=100ms');
+      expect(options.query_timeout).toBe(500);
+    }
     async connect() {}
     async end() {}
     async query(query: string, args: unknown[] = []) {
@@ -58,6 +64,8 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
         observationReads++;
         return { rows: selected.map(item => ({ ...item,
           cli_match: item.cli_match && args[5] === "postil CLI version 0.9.21",
+          release_match: item.release_match && args[8] === `postil worker release ${target}` &&
+            query.includes("l.seq=1 AND l.line=$9"),
           ...(observationReads <= (options.pendingPolls ?? 0)
             ? { status: "running", finished: false } : {}),
         })) };
@@ -91,18 +99,37 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
   };
   const process = {
     argv: ["bun", Buffer.from(JSON.stringify(input)).toString("base64")],
-    env: { DATABASE_URL: randomBytes(24).toString("hex"), GITHUB_APP_ID: "11", GITHUB_APP_PRIVATE_KEY: privateKey },
+    env: { DATABASE_URL: randomBytes(24).toString("hex"), GITHUB_APP_ID: "11", GITHUB_APP_PRIVATE_KEY: privateKey,
+      POSTIL_RELEASE_SHA: options.executingRelease ?? target },
     stdout: { write: (value: string) => { output += value; } },
     exit: () => { errors++; },
   };
-  await runInNewContext(remoteReviewProgram, {
-    require: (name: string) => name === "pg" ? { Client } : require(name),
-    Buffer, process, fetch, AbortSignal,
-    Date: class { static now() { return now; } },
-    Bun: { sleep: async (milliseconds: number) => { now += milliseconds + 60000; } },
-    console: { error: () => { errors++; } },
-  });
-  return { output, errors, rerequests, tokenMints, calls };
+  let remoteSleeps = 0;
+  const remoteDurations: number[] = [];
+  try {
+    const receipt = await awaitOwnedHostedReview(input, async observation => {
+      let observed = "";
+      const started = now;
+      await runInNewContext(remoteReviewProgram, {
+        require: (name: string) => name === "pg" ? { Client } : require(name),
+        Buffer, process: { ...process,
+          argv: ["bun", Buffer.from(JSON.stringify(observation)).toString("base64")],
+          stdout: { write: (value: string) => { observed += value; } },
+        }, fetch, AbortSignal,
+        Date: class { static now() { return now; } },
+        Bun: { sleep: async (milliseconds: number) => {
+          remoteSleeps++;
+          now += milliseconds + 60000;
+          if (options.enforceExecLimit) throw Error("Fly exec exceeded its 60-second transport limit");
+        } },
+        console: { error: () => { errors++; } },
+      });
+      remoteDurations.push(now - started);
+      return JSON.parse(observed);
+    }, { now: () => now, sleep: async milliseconds => { now += milliseconds + 60000; } });
+    output = JSON.stringify(receipt);
+  } catch { errors++; }
+  return { output, errors, rerequests, tokenMints, calls, remoteSleeps, remoteDurations, elapsed: now - 1800000000000 };
 }
 
 describe("owned hosted release review probe", () => {
@@ -121,6 +148,52 @@ describe("owned hosted release review probe", () => {
     expect(accepted.errors).toBe(0);
     expect(accepted.rerequests).toBe(1);
     expect(JSON.parse(accepted.output).reviewId).toBe(101);
+    expect(accepted.remoteSleeps).toBe(0);
+    expect(accepted.remoteDurations.every(milliseconds => milliseconds < 60_000)).toBe(true);
+    expect(accepted.elapsed).toBeGreaterThan(180_000);
+  });
+
+  test("a review longer than Fly exec's 60-second limit uses bounded observations", async () => {
+    const accepted = await simulate([[row(101)]], { pendingPolls: 3, enforceExecLimit: true });
+    expect(accepted.errors).toBe(0);
+    expect(accepted.rerequests).toBe(1);
+    expect(JSON.parse(accepted.output).reviewId).toBe(101);
+    expect(accepted.remoteSleeps).toBe(0);
+    expect(accepted.remoteDurations.every(milliseconds => milliseconds < 60_000)).toBe(true);
+    expect(accepted.elapsed).toBeGreaterThan(180_000);
+  });
+
+  test("the runner rejects a response that arrives after its overall deadline", async () => {
+    let now = 1800000000000;
+    const invoke = () => {
+      now += 10 * 60_000;
+      return { ...input, state: 'accepted', reviewId: 101, advisoryCheckRunId: 201, gateCheckRunId: 202 };
+    };
+    await expect(awaitOwnedHostedReview(input, invoke, { now: () => now, sleep: async () => {} }))
+      .rejects.toThrow('deadline exceeded');
+  });
+
+  test.each([
+    { state: 'retry', watermark: 101 },
+    { state: 'waiting', watermark: -1 },
+    { state: 'accepted', reviewId: 101, advisoryCheckRunId: 201, gateCheckRunId: 202 },
+  ])("the initial request cannot return an unbound retry or accepted attempt", async observation => {
+    await expect(awaitOwnedHostedReview(input, () => ({ ...input, ...observation }), {
+      now: () => 1800000000000, sleep: async () => {},
+    })).rejects.toThrow();
+  });
+
+  test("an identical CLI version on the source worker cannot authorize target acceptance", async () => {
+    const sourceOnly = await simulate([[row(101, { release_match: false })]]);
+    expect(sourceOnly.output).toBe("");
+    expect(sourceOnly.errors).toBeGreaterThan(0);
+    const accepted = await simulate([[row(101, { release_match: false })], [row(102)]]);
+    expect(JSON.parse(accepted.output).reviewId).toBe(102);
+    expect(accepted.rerequests).toBe(2);
+    const wrongRuntime = await simulate([[row(101)]], { executingRelease: randomBytes(20).toString("hex") });
+    expect(wrongRuntime.output).toBe("");
+    expect(wrongRuntime.tokenMints).toBe(0);
+    expect(wrongRuntime.rerequests).toBe(0);
   });
 
   test("generated duplicate and reordered observations cannot borrow another attempt or head", async () => {

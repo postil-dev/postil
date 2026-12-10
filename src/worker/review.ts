@@ -545,6 +545,10 @@ export class ReviewLogWriter {
   constructor(private readonly reviewId: number) {
     this.timer = setInterval(() => void this.flush(), REVIEW_LOG_FLUSH_MS);
     this.timer.unref?.();
+    const releaseSha = optionalEnv("POSTIL_RELEASE_SHA");
+    if (releaseSha && /^[0-9a-f]{40}$/.test(releaseSha)) {
+      this.line(`postil worker release ${releaseSha}`);
+    }
   }
 
   setSensitiveValues(values: string[]): void {

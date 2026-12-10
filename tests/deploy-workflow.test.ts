@@ -29,7 +29,7 @@ const binding = {
 };
 function fleet() {
   return ["web", "web", "worker", "monitor", "worker"].map((group, index) => ({
-    id: `a${index}`, state: "started", host_status: "ok", release: sourceSha,
+    id: `a${index}`, region: "lhr", state: "started", host_status: "ok", release: sourceSha,
     image_ref: { registry: "registry.fly.io", repository: "postil-web", digest },
     checks: [{ status: "passing" }],
     config: {
@@ -56,6 +56,7 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
   const directory = mkdtempSync(join(tmpdir(), "postil-deploy-test-"));
   try {
     writeFileSync(join(directory, "machines.json"), JSON.stringify(machines));
+    writeFileSync(join(directory, "postil-full-snapshot.json"), JSON.stringify(snapshot));
     writeFileSync(join(directory, "postil-source-machines.json"), JSON.stringify(snapshot.filter(machine => approvedMachineIds.includes(machine.id))));
     const retained = deadlineEnvironment.RETAINED_MACHINE_IDS ?? "[]";
     const baseline = Bun.spawnSync(["jq", "-cS", "--arg", "retained", retained,
@@ -73,11 +74,17 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
     const volumePredicate = script.match(/\(\.name \/\/ \.Name\) == "([^"]+)" and \(\.region \/\/ \.Region\) == "([^"]+)"/);
     writeFileSync(join(directory, "volumes.json"), JSON.stringify(volumePredicate
       ? [{ name: volumePredicate[1], region: volumePredicate[2], id: "vol_test" }]
-      : []));
+      : [{ name: "postil_monitor_state", region: "lhr", id: "vol_test" }]));
     const result = Bun.spawnSync(["bash", "-c", `
       date() { printf '%s\\n' "$TEST_NOW_EPOCH"; }
       sleep() { printf '%s\\n' "$1" >> "$RUNNER_TEMP/sleeps"; }
+      timeout() { shift; "$@"; }
       bun() {
+        if [[ "$*" == "scripts/restore-managed-fleet.ts same-job" ]]; then
+          export -f flyctl
+          command bun tests/fixtures/restore-managed-fleet-runner.ts
+          return
+        fi
         if [[ "$*" == "run scripts/deploy-managed-fleet.ts target" ]]; then
           [[ "\${TEST_TARGET_PROBE_FAIL:-0}" != "1" ]]
           return
@@ -115,6 +122,16 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
             mv "$RUNNER_TEMP/next-secrets.json" "$RUNNER_TEMP/secrets.json"
             printf 'staged\n' ;;
           "deploy --remote-only")
+            if [[ "$*" == *"--build-only --push"* ]]; then
+              [[ "$*" == *"--depot=false --builder-pool=false"* ]] || return 97
+              [[ "$*" == *"--image-label postil-recovery-100-1"* ]] || return 97
+              if [[ "\${TEST_BUILD_BAD_DIGEST:-0}" == "1" ]]; then
+                printf 'postil-recovery-100-1: digest: malformed size: 123\n'
+              else
+                printf 'postil-recovery-100-1: digest: sha256:%064d size: 123\n' 0
+              fi
+              return
+            fi
             [[ "$*" == *"--only-machines $FIRST_MACHINE_IDS"* || "$*" == *"--only-machines $REMAINING_MACHINE_IDS"* ]] || return 97
             [[ "$*" == *"--max-concurrent 1 --update-only --ha=false"* ]] || return 97
             # Fly validates mounts for configured process groups before update-only.
@@ -160,13 +177,26 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
             jq -er --arg id "$3" '.[] | select(.id == $id and .state != "stopped") | .release' "$RUNNER_TEMP/machines.json" ;;
           "machine status") echo 'Error: unknown flag: --json' >&2; return 64 ;;
           "machine update")
-            printf '%s\\n' "$*" >> "$RUNNER_TEMP/updates"
+            if [[ "\${TEST_REJECT_IMAGE_RESOLUTION:-0}" == "1" && "$*" == *"--image "* ]]; then return 1; fi
+            local restore_config="" previous="" argument
+            for argument in "$@"; do
+              if [[ "$previous" == "--machine-config" ]]; then restore_config="$argument"; fi
+              previous="$argument"
+            done
+            [[ -n "$restore_config" && -f "$restore_config" ]] || return 96
+            jq -e --arg image "$SOURCE_IMAGE" '.image == $image' "$restore_config" >/dev/null || return 96
+            printf 'machine update %s --app postil-web --machine-config [private] --wait-timeout 120 --yes\\n' "$3" >> "$RUNNER_TEMP/updates"
             if [[ "\${TEST_FAIL_UPDATE_ID:-}" == "$3" ]]; then return 1; fi
-            jq --arg id "$3" --arg image "$SOURCE_IMAGE" --arg sha "$SOURCE_RELEASE_SHA" --arg unhealthy "\${TEST_LEAVE_UNHEALTHY_ID:-}" '
-              map(if .id == $id then .config.image = $image | .image_ref.digest = ($image | split("@")[1]) | .release = $sha | .state = "started" | .host_status = "ok" | (.checks[]?.status) = "passing" |
+            jq --slurpfile config "$restore_config" --arg id "$3" --arg image "$SOURCE_IMAGE" --arg sha "$SOURCE_RELEASE_SHA" --arg unhealthy "\${TEST_LEAVE_UNHEALTHY_ID:-}" '
+              map(if .id == $id then .config = $config[0] | .image_ref.digest = ($image | split("@")[1]) | .release = $sha | .state = "started" | .host_status = "ok" | (.checks[]?.status) = "passing" |
                 if .id == $unhealthy then .checks[0].status = "critical" else . end else . end)
             ' "$RUNNER_TEMP/machines.json" > "$RUNNER_TEMP/next.json"
             mv "$RUNNER_TEMP/next.json" "$RUNNER_TEMP/machines.json"
+            if [[ "\${TEST_DELAYED_WEB_FAILURE:-0}" == "1" && "$3" == "a2" ]]; then
+              jq 'map(if .id == "a1" then .checks[0].status = "critical" else . end)' \
+                "$RUNNER_TEMP/machines.json" > "$RUNNER_TEMP/next.json"
+              mv "$RUNNER_TEMP/next.json" "$RUNNER_TEMP/machines.json"
+            fi
             if [[ -f "$RUNNER_TEMP/after-update-machines.json" ]]; then
               cp "$RUNNER_TEMP/after-update-machines.json" "$RUNNER_TEMP/status-machines.json"
             else
@@ -177,7 +207,8 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
       }
       ${script}
     `], {
-      env: { ...process.env, RUNNER_TEMP: directory, GITHUB_OUTPUT: join(directory, "output"),
+      env: { ...process.env, RUNNER_TEMP: directory, GITHUB_OUTPUT: join(directory, "output"), GITHUB_ENV: join(directory, "env"),
+        GITHUB_RUN_ID: "100", GITHUB_RUN_ATTEMPT: "1",
         TARGET_RELEASE_SHA: targetSha, ORCHESTRATION_SHA: targetSha, SOURCE_RELEASE_SHA: sourceSha, SOURCE_IMAGE: sourceImage, POSTIL_CLI_TAG: "v0.9.21", MONITOR_VOLUME_ID: "vol_test", TEST_NOW_EPOCH: "1800000000",
         ROLLBACK_DEADLINE_EPOCH: "1800006000", ROLLBACK_TARGET_SHA: targetSha,
         ROLLBACK_SOURCE_SHA: sourceSha, ROLLBACK_SOURCE_IMAGE: sourceImage,
@@ -185,17 +216,35 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
         REMAINING_MACHINE_IDS: "a1,a4,a3", FIRST_WEB_ID: "a0", FIRST_WORKER_ID: "a2",
         FIRST_IMAGE: targetImage, ACCEPTED: "",
         ACCEPTANCE_CONTEXT: JSON.stringify({ repository: "postil-dev/postil", pr: 1, head: targetSha, checkRun: 1 }),
-        TARGET_IMAGE: "", ...deadlineEnvironment },
+        TARGET_IMAGE: "", METRICS_API_KEY: "fixture-only", ...deadlineEnvironment },
       stdout: "pipe", stderr: "pipe", timeout: 10_000,
     });
     const read = (name: string) => { try { return readFileSync(join(directory, name), "utf8"); } catch { return ""; } };
-    return { code: result.exitCode, error: result.stderr.toString(), stdout: result.stdout.toString(), output: read("output"), calls: read("exec-calls"), sleeps: read("sleeps"), updates: read("updates"), deployArgs: read("deploy-args"), stagedInput: read("staged-input"), capturedSecrets: read("postil-source-secrets.json"), observedSecrets: JSON.parse(read("secrets.json")), machines: JSON.parse(read("machines.json")) };
+    return { code: result.exitCode, error: result.stderr.toString(), stdout: result.stdout.toString(), output: read("output"), environment: read("env"), calls: read("exec-calls"), sleeps: read("sleeps"), updates: read("updates"), deployArgs: read("deploy-args"), stagedInput: read("staged-input"), capturedSecrets: read("postil-source-secrets.json"), observedSecrets: JSON.parse(read("secrets.json")), machines: JSON.parse(read("machines.json")) };
   } finally {
     rmSync(directory, { recursive: true });
   }
 }
 
 describe("managed deployment contract", () => {
+  test("a built target is bound to one immutable digest before manifest upload and replacement", () => {
+    const ids = steps.map(step => step.id);
+    expect(ids.indexOf("build-target")).toBeLessThan(ids.indexOf("deploy"));
+    const capture = steps.findIndex(step => step.name === "Capture metadata-only fleet recovery manifest");
+    const upload = steps.findIndex(step => step.name === "Persist fleet recovery manifest before replacement");
+    const readback = steps.findIndex(step => step.name === "Read back exact persisted fleet recovery manifest");
+    expect(ids.indexOf("build-target")).toBeLessThan(capture);
+    expect(capture).toBeLessThan(upload);
+    expect(upload).toBeLessThan(readback);
+    expect(readback).toBeLessThan(ids.indexOf("deploy"));
+    const built = runStep("build-target");
+    expect(built.code, built.error).toBe(0);
+    expect(built.environment).toBe(`TARGET_IMAGE=registry.fly.io/postil-web@sha256:${"0".repeat(64)}\n`);
+    const malformed = runStep("build-target", fleet(), fleet(), stagedSecrets, undefined,
+      fleet(), undefined, { TEST_BUILD_BAD_DIGEST: "1" });
+    expect(malformed.code).not.toBe(0);
+    expect(malformed.environment).toBe("");
+  });
   test("the single concurrency holder gates source peers on both first-target proofs", () => {
     expect(workflow.concurrency).toMatchObject({ group: "fly-deploy", "cancel-in-progress": false });
     expect(Object.keys(workflow.on.workflow_dispatch.inputs).length).toBeLessThanOrEqual(10);
@@ -280,7 +329,16 @@ describe("managed deployment contract", () => {
     }
     expect(assignments).toBe(30);
     expect(recoveredPrefixes).toBe(150);
-  }, 120_000);
+    // Each restored prefix now reads fresh health before selecting its next member.
+  }, 240_000);
+
+  test("rollback restores immutable images without the image resolution path", () => {
+    const result = runStep("rollback", mixedFleet(), fleet(), undefined,
+      undefined, undefined, undefined, { TEST_REJECT_IMAGE_RESOLUTION: "1" });
+    expect(result.code, result.error).toBe(0);
+    expect(result.machines.every((machine: ReturnType<typeof fleet>[number]) =>
+      machine.image_ref.digest === digest)).toBe(true);
+  });
 
   test("peer deployment accepts the unchanged partial feedback-secret deployment after phase one", () => {
     const partialSecrets = [...secretMetadata, { ...stagedFeedback, status: "Partial" }];
@@ -359,7 +417,7 @@ describe("managed deployment contract", () => {
       expect(failed.machines.find((machine: ReturnType<typeof fleet>[number]) =>
         machine.id === updateOrder[boundary - 1])?.release).toBe(targetSha);
     }
-  });
+  }, 60_000);
 
   test("supplied immutable runtime can differ from the workflow SHA; a build cannot", () => {
     const supplied = runStep("admission", fleet(), fleet(), secretMetadata, undefined,
@@ -443,12 +501,9 @@ describe("managed deployment contract", () => {
       target.image_ref.digest = `sha256:${randomBytes(32).toString("hex")}`;
       target.release = targetSha;
       const recovered = runStep("rollback", partial, before, stagedSecrets, undefined, partial, undefined, retainedEnvironment);
-      expect(recovered.code, recovered.error).toBe(0);
-      expect(recovered.calls.trim().split("\n")).not.toContain("b0");
-      expect(recovered.updates).not.toContain("machine update b0");
-      expect(recovered.machines.find((machine: ReturnType<typeof fleet>[number]) => machine.id === "b0")).toEqual(seed % 4 === 3 ? undefined : held);
-      expect(recovered.machines.filter((machine: ReturnType<typeof fleet>[number]) => machine.id !== "b0")
-        .every((machine: ReturnType<typeof fleet>[number]) => machine.image_ref.digest === digest && machine.release === sourceSha)).toBe(true);
+      expect(recovered.code).not.toBe(0);
+      expect(recovered.error).toMatch(/retained worker changed|fleet membership changed/);
+      expect(recovered.updates).toBe("");
     }
   }, 30_000);
 
@@ -531,7 +586,7 @@ describe("managed deployment contract", () => {
     const result = runStep("rollback", machines, fleet(), stagedSecrets, undefined, machines, undefined,
       { TEST_FAIL_RESTORED: "1" });
     expect(result.code).not.toBe(0);
-    expect(result.stdout).toContain("A restored machine did not report its release SHA");
+    expect(result.error).toContain("source runtime SHA is not restored");
     expect(result.calls.trim().split("\n").filter(id => id === "a0")).toHaveLength(3);
     expect(result.sleeps.trim().split("\n")).toHaveLength(2);
     expect(result.updates.trim().split("\n")).toHaveLength(1);
@@ -745,7 +800,7 @@ describe("managed deployment contract", () => {
       { ROLLBACK_DEADLINE_EPOCH: String(1800000000 + window - 1) });
     expect(result.code).toBe(1);
     expect(result.updates).toBe("");
-    expect(result.stdout).toContain("insufficient time");
+    expect(result.stdout + result.error).toContain("insufficient time");
   });
 
   test("deadline windows cover all mutation bounds and preserve margin after queuing", () => {
@@ -768,7 +823,7 @@ describe("managed deployment contract", () => {
     else observed.push(structuredClone(observed[0]!));
     const result = runStep("rollback", fleet(), fleet(), stagedSecrets, undefined, observed);
     expect(result.code).not.toBe(0);
-    expect(result.error).toContain("Fleet membership or retained worker state differs from the approved release");
+    expect(result.error).toContain("fleet membership changed");
     expect(result.updates).toBe("");
   });
 
@@ -780,7 +835,7 @@ describe("managed deployment contract", () => {
     else observed.push(structuredClone(observed[1]!));
     const result = runStep("rollback", machines, fleet(), stagedSecrets, undefined, machines, observed);
     expect(result.code).not.toBe(0);
-    expect(result.error).toContain("Fleet membership or retained worker state differs from the approved release");
+    expect(result.error).toContain("fleet membership changed");
     expect(result.updates.trim().split("\n")).toHaveLength(1);
   });
 
@@ -793,7 +848,7 @@ describe("managed deployment contract", () => {
     expect(source.match(/flyctl secrets import --stage --app postil-web/g)).toHaveLength(1);
     expect(source).not.toMatch(/flyctl secrets (unset|set)/);
     expect(source).not.toContain("Infisical/secrets-action");
-    expect(workflow.permissions).toEqual({ contents: "read" });
+    expect(workflow.permissions).toEqual({ contents: "read", actions: "read" });
     expect(source).not.toContain("flyctl machine start");
     expect(steps.some((step) => step.id === "recover")).toBe(false);
     for (const step of steps.filter((step) => step.run)) {
@@ -1173,7 +1228,7 @@ describe("managed deployment contract", () => {
     }
     const result = runStep("rollback", machines, snapshot);
     expect(result.code, result.error).toBe(0);
-    expect(result.updates.trim()).toBe(`machine update a1 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`);
+    expect(result.updates.trim()).toBe(`machine update a1 --app postil-web --machine-config [private] --wait-timeout 120 --yes`);
     expect(result.machines[1].release).toBe(sourceSha);
     expect(result.machines[1].image_ref.digest).toBe(digest);
     expect(result.machines[1].config.metadata).toEqual(machines[1]!.config.metadata);
@@ -1212,7 +1267,7 @@ describe("managed deployment contract", () => {
     machines[1]!.release = targetSha;
     const result = runStep("rollback", machines);
     expect(result.code, result.error).toBe(0);
-    expect(result.updates.trim()).toBe(`machine update a1 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`);
+    expect(result.updates.trim()).toBe(`machine update a1 --app postil-web --machine-config [private] --wait-timeout 120 --yes`);
     expect(result.machines).toEqual(fleet());
     const taggedSource = fleet();
     for (const machine of taggedSource) machine.config.image = "registry.fly.io/postil-web:source";
@@ -1230,7 +1285,7 @@ describe("managed deployment contract", () => {
     stoppedSource[1]!.state = "stopped";
     const sourceResult = runStep("rollback", stoppedSource);
     expect(sourceResult.code, sourceResult.error).toBe(0);
-    expect(sourceResult.updates.trim()).toBe(`machine update a1 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`);
+    expect(sourceResult.updates.trim()).toBe(`machine update a1 --app postil-web --machine-config [private] --wait-timeout 120 --yes`);
     expect(sourceResult.machines).toEqual(fleet());
 
     const stoppedTarget = fleet();
@@ -1240,7 +1295,7 @@ describe("managed deployment contract", () => {
     stoppedTarget[1]!.release = targetSha;
     const targetResult = runStep("rollback", stoppedTarget);
     expect(targetResult.code, targetResult.error).toBe(0);
-    expect(targetResult.updates.trim()).toBe(`machine update a1 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`);
+    expect(targetResult.updates.trim()).toBe(`machine update a1 --app postil-web --machine-config [private] --wait-timeout 120 --yes`);
     expect(targetResult.machines).toEqual(fleet());
   });
 
@@ -1255,16 +1310,15 @@ describe("managed deployment contract", () => {
     const result = runStep("rollback", machines);
     expect(result.code, result.error).toBe(0);
     expect(result.updates.trim().split("\n")).toEqual(["a0", "a1", "a2", "a4"].map(id =>
-      `machine update ${id} --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`));
+      `machine update ${id} --app postil-web --machine-config [private] --wait-timeout 120 --yes`));
     expect(result.machines).toEqual(fleet());
 
     for (const environment of [{ TEST_FAIL_UPDATE_ID: "a0" }, { TEST_LEAVE_UNHEALTHY_ID: "a0" }] as Record<string, string>[]) {
       const failed = runStep("rollback", structuredClone(machines), fleet(), stagedSecrets, undefined,
         structuredClone(machines), undefined, environment);
       expect(failed.code).not.toBe(0);
-      expect(failed.updates.trim().split("\n")).toEqual([
-        `machine update a0 --app postil-web --image ${sourceImage} --wait-timeout 120 --yes`,
-      ]);
+      expect(failed.updates.trim().split("\n")).toHaveLength(15);
+      expect(failed.updates).not.toContain("machine update a1");
     }
 
     const unauthorized = structuredClone(machines);
@@ -1274,15 +1328,33 @@ describe("managed deployment contract", () => {
     expect(rejected.updates).toBe("");
   });
 
-  test("does not replace a healthy machine without a healthy same-group peer", () => {
+  test("restores the unhealthy same-group peer before replacing a healthy machine", () => {
     const machines = fleet();
     machines[0]!.image_ref.digest = `sha256:${"c".repeat(64)}`;
     machines[0]!.config.image = `registry.fly.io/postil-web@${machines[0]!.image_ref.digest}`;
     machines[0]!.release = targetSha;
     machines[1]!.state = "stopped";
     const result = runStep("rollback", machines);
-    expect(result.code).not.toBe(0);
-    expect(result.updates).toBe("");
+    expect(result.code, result.error).toBe(0);
+    expect(result.updates.trim().split("\n")).toEqual(["a1", "a0"].map(id =>
+      `machine update ${id} --app postil-web --machine-config [private] --wait-timeout 120 --yes`));
+    expect(result.machines).toEqual(fleet());
+  });
+
+  test("reselects an unhealthy replica when a peer fails during recovery", () => {
+    const machines = fleet();
+    for (const machine of machines.filter(machine => ["a0", "a1", "a2"].includes(machine.id))) {
+      machine.image_ref.digest = targetImage.split("@")[1]!;
+      machine.config.image = targetImage;
+      machine.release = targetSha;
+    }
+    machines[2]!.checks[0]!.status = "critical";
+    const result = runStep("rollback", machines, fleet(), stagedSecrets, undefined,
+      machines, undefined, { TEST_DELAYED_WEB_FAILURE: "1" });
+    expect(result.code, result.error).toBe(0);
+    expect(result.updates.trim().split("\n")).toEqual(["a2", "a1", "a0"].map(id =>
+      `machine update ${id} --app postil-web --machine-config [private] --wait-timeout 120 --yes`));
+    expect(result.machines).toEqual(fleet());
   });
 
   test("refuses an unavailable runtime identity on a healthy machine", () => {
