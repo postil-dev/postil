@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { runInNewContext } from "node:vm";
-import { remoteReviewProgram } from "../scripts/probe-hosted-release-review";
+import { awaitOwnedHostedReview, remoteReviewProgram } from "../scripts/probe-hosted-release-review";
 
 const head = randomBytes(20).toString("hex");
 const target = randomBytes(20).toString("hex");
@@ -23,7 +23,7 @@ const row = (id: number, changes: Partial<Observation> = {}): Observation => ({
 async function simulate(attempts: readonly (readonly Observation[])[], options: {
   associations?: number; selectedHead?: string; checkHead?: string;
   checkExternalId?: string; previousCount?: number; rerunStatus?: number; advisoryConclusion?: string;
-  pendingPolls?: number; executingRelease?: string;
+  pendingPolls?: number; executingRelease?: string; enforceExecLimit?: boolean;
 } = {}) {
   let now = 1800000000000;
   let rerequests = 0;
@@ -34,6 +34,12 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
   const calls: Array<{ path: string; method: string; signal: boolean }> = [];
   const token = randomBytes(32).toString("hex");
   class Client {
+    constructor(options: { options: string; query_timeout: number }) {
+      expect(options.options).toContain('default_transaction_read_only=on');
+      expect(options.options).toContain('statement_timeout=500ms');
+      expect(options.options).toContain('lock_timeout=100ms');
+      expect(options.query_timeout).toBe(500);
+    }
     async connect() {}
     async end() {}
     async query(query: string, args: unknown[] = []) {
@@ -98,14 +104,32 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
     stdout: { write: (value: string) => { output += value; } },
     exit: () => { errors++; },
   };
-  await runInNewContext(remoteReviewProgram, {
-    require: (name: string) => name === "pg" ? { Client } : require(name),
-    Buffer, process, fetch, AbortSignal,
-    Date: class { static now() { return now; } },
-    Bun: { sleep: async (milliseconds: number) => { now += milliseconds + 60000; } },
-    console: { error: () => { errors++; } },
-  });
-  return { output, errors, rerequests, tokenMints, calls };
+  let remoteSleeps = 0;
+  const remoteDurations: number[] = [];
+  try {
+    const receipt = await awaitOwnedHostedReview(input, async observation => {
+      let observed = "";
+      const started = now;
+      await runInNewContext(remoteReviewProgram, {
+        require: (name: string) => name === "pg" ? { Client } : require(name),
+        Buffer, process: { ...process,
+          argv: ["bun", Buffer.from(JSON.stringify(observation)).toString("base64")],
+          stdout: { write: (value: string) => { observed += value; } },
+        }, fetch, AbortSignal,
+        Date: class { static now() { return now; } },
+        Bun: { sleep: async (milliseconds: number) => {
+          remoteSleeps++;
+          now += milliseconds + 60000;
+          if (options.enforceExecLimit) throw Error("Fly exec exceeded its 60-second transport limit");
+        } },
+        console: { error: () => { errors++; } },
+      });
+      remoteDurations.push(now - started);
+      return JSON.parse(observed);
+    }, { now: () => now, sleep: async milliseconds => { now += milliseconds + 60000; } });
+    output = JSON.stringify(receipt);
+  } catch { errors++; }
+  return { output, errors, rerequests, tokenMints, calls, remoteSleeps, remoteDurations, elapsed: now - 1800000000000 };
 }
 
 describe("owned hosted release review probe", () => {
@@ -124,6 +148,39 @@ describe("owned hosted release review probe", () => {
     expect(accepted.errors).toBe(0);
     expect(accepted.rerequests).toBe(1);
     expect(JSON.parse(accepted.output).reviewId).toBe(101);
+    expect(accepted.remoteSleeps).toBe(0);
+    expect(accepted.remoteDurations.every(milliseconds => milliseconds < 60_000)).toBe(true);
+    expect(accepted.elapsed).toBeGreaterThan(180_000);
+  });
+
+  test("a review longer than Fly exec's 60-second limit uses bounded observations", async () => {
+    const accepted = await simulate([[row(101)]], { pendingPolls: 3, enforceExecLimit: true });
+    expect(accepted.errors).toBe(0);
+    expect(accepted.rerequests).toBe(1);
+    expect(JSON.parse(accepted.output).reviewId).toBe(101);
+    expect(accepted.remoteSleeps).toBe(0);
+    expect(accepted.remoteDurations.every(milliseconds => milliseconds < 60_000)).toBe(true);
+    expect(accepted.elapsed).toBeGreaterThan(180_000);
+  });
+
+  test("the runner rejects a response that arrives after its overall deadline", async () => {
+    let now = 1800000000000;
+    const invoke = () => {
+      now += 10 * 60_000;
+      return { ...input, state: 'accepted', reviewId: 101, advisoryCheckRunId: 201, gateCheckRunId: 202 };
+    };
+    await expect(awaitOwnedHostedReview(input, invoke, { now: () => now, sleep: async () => {} }))
+      .rejects.toThrow('deadline exceeded');
+  });
+
+  test.each([
+    { state: 'retry', watermark: 101 },
+    { state: 'waiting', watermark: -1 },
+    { state: 'accepted', reviewId: 101, advisoryCheckRunId: 201, gateCheckRunId: 202 },
+  ])("the initial request cannot return an unbound retry or accepted attempt", async observation => {
+    await expect(awaitOwnedHostedReview(input, () => ({ ...input, ...observation }), {
+      now: () => 1800000000000, sleep: async () => {},
+    })).rejects.toThrow();
   });
 
   test("an identical CLI version on the source worker cannot authorize target acceptance", async () => {
