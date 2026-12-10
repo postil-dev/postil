@@ -400,7 +400,7 @@ jobs:
             echo "::error::The build image label is invalid."
             exit 1
           fi
-          if ! timeout 540s flyctl deploy --remote-only --build-only --push \
+          if ! timeout 540s flyctl deploy --remote-only --depot=false --builder-pool=false --build-only --push \
             --image-label "${label}" \
             --build-arg POSTIL_CLI_REV="${POSTIL_CLI_TAG}" \
             --build-arg POSTIL_RELEASE_SHA="${TARGET_RELEASE_SHA}" \

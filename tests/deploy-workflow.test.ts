@@ -123,6 +123,7 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
             printf 'staged\n' ;;
           "deploy --remote-only")
             if [[ "$*" == *"--build-only --push"* ]]; then
+              [[ "$*" == *"--depot=false --builder-pool=false"* ]] || return 97
               [[ "$*" == *"--image-label postil-recovery-100-1"* ]] || return 97
               if [[ "\${TEST_BUILD_BAD_DIGEST:-0}" == "1" ]]; then
                 printf 'postil-recovery-100-1: digest: malformed size: 123\n'
