@@ -53,6 +53,7 @@ describeDb("operational recovery through the worker and CLI", () => {
     delete process.env.POSTIL_ENDPOINT_AUTH_HEADER;
     delete process.env.POSTIL_ENDPOINT_AUTH_VALUE;
     const q = fixture.pool;
+    await q.query("UPDATE review_feedback_control SET mode='enabled' WHERE id=1");
     orgId = Number((await q.query("INSERT INTO organizations(slug,name,github_org_id) VALUES ('workflow','Workflow',990003) RETURNING id")).rows[0].id);
     installationId = Number((await q.query("INSERT INTO installations(github_installation_id,account_login,account_type,org_id) VALUES (990001,'workflow','Organization',$1) RETURNING id", [orgId])).rows[0].id);
     repositoryId = Number((await q.query("INSERT INTO repositories(installation_id,github_repo_id,full_name,private,enabled) VALUES ($1,990002,'workflow/repo',false,true) RETURNING id", [installationId])).rows[0].id);
