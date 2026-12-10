@@ -57,6 +57,18 @@ printf '%s' "$HTTP_CODE"
 }
 
 describe("iLert event action transport", () => {
+  test("binds the repository integration secret to every monitor event", () => {
+    const workflow = parse(readFileSync(new URL("../.github/workflows/production-monitor.yml", import.meta.url), "utf8")) as {
+      jobs: Record<string, { steps: Array<{ uses?: string; env?: Record<string, string> }> }>;
+    };
+    const events = Object.values(workflow.jobs).flatMap((job) => job.steps)
+      .filter((step) => step.uses === "./.github/actions/ilert-event");
+    expect(events).toHaveLength(3);
+    for (const event of events) {
+      expect(event.env?.ILERT_INTEGRATION_KEY).toBe("${{ secrets.ILERT_INTEGRATION_KEY }}");
+    }
+  });
+
   test.each([
     ["ALERT", "diagnostic details"],
     ["RESOLVE", ""],
