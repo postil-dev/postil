@@ -545,22 +545,14 @@ jobs:
     if: ${{ always() && (needs.smoke.result == 'failure' || needs.release-recovery.result == 'failure' || needs.release-recovery.result == 'cancelled' || inputs.test_alert == true) }}
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - name: Load alerting secret from Infisical
-        uses: Infisical/secrets-action@77ab1f4ccd183a543cb5b42435fbd181189f4995 # v1.0.16
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
       - name: Send ilert event
         uses: ./.github/actions/ilert-event
+        env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
         with:
           event-type: ALERT
           summary: ${{ (needs.release-recovery.result == 'failure' || needs.release-recovery.result == 'cancelled') && 'Postil release recovery failed' || needs.smoke.result == 'failure' && 'Postil production monitor failed' || 'Postil production monitor test alert' }}
@@ -580,7 +572,6 @@ jobs:
     if: ${{ always() && (needs.release-recovery.outputs.clear == 'true' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')) }}
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -594,17 +585,10 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: bun scripts/run-release-migrations.ts --verify-clear
-      - name: Load alerting secret from Infisical
-        uses: Infisical/secrets-action@77ab1f4ccd183a543cb5b42435fbd181189f4995 # v1.0.16
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
       - name: Resolve ilert release recovery alert
         uses: ./.github/actions/ilert-event
+        env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
         with:
           event-type: RESOLVE
           summary: Postil release recovery cleared
@@ -616,7 +600,6 @@ jobs:
     if: ${{ needs.smoke.result == 'success' && inputs.test_alert != true }}
     permissions:
       contents: read
-      id-token: write
       actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -633,19 +616,11 @@ jobs:
             --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})][0].conclusion // \"none\"")"
           echo "conclusion=${previous}" >> "$GITHUB_OUTPUT"
           echo "Previous completed run conclusion: ${previous}"
-      - name: Load alerting secret from Infisical
-        if: ${{ steps.previous.outputs.conclusion == 'failure' }}
-        uses: Infisical/secrets-action@77ab1f4ccd183a543cb5b42435fbd181189f4995 # v1.0.16
-        with:
-          method: oidc
-          identity-id: ${{ secrets.INFISICAL_MACHINE_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          domain: https://eu.infisical.com
-          secret-path: /postil
       - name: Resolve ilert alert
         if: ${{ steps.previous.outputs.conclusion == 'failure' }}
         uses: ./.github/actions/ilert-event
+        env:
+          ILERT_INTEGRATION_KEY: ${{ secrets.ILERT_INTEGRATION_KEY }}
         with:
           event-type: RESOLVE
           summary: Postil production monitor recovered
