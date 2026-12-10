@@ -13,6 +13,7 @@ export const remoteReviewProgram = String.raw`(async () => {
      !exactId(input.pr)||!exactId(input.checkRun)||!exactSha(input.head)||
      !exactSha(input.target)||!/^postil [0-9]+\.[0-9]+\.[0-9]+$/.test(input.version)||
      !/^[0-9a-f]{64}$/.test(input.hash)||!exactId(input.deadline))throw Error('invalid input');
+  if(process.env.POSTIL_RELEASE_SHA!==input.target)throw Error('wrong executing release');
   const end=Math.min(Date.now()+9*60*1000,input.deadline*1000-35*60*1000);
   if(end-Date.now()<8*60*1000)throw Error('insufficient recovery budget');
   const db=new Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:3000,query_timeout:5000,statement_timeout:5000});
@@ -71,8 +72,8 @@ export const remoteReviewProgram = String.raw`(async () => {
      !Array.isArray(selected.pull_requests)||selected.pull_requests.length!==1||
      selected.pull_requests[0]?.number!==input.pr||selected.pull_requests[0]?.head?.sha!==input.head)throw Error('check run association changed');
   const observations=async(watermark)=>read(
-    'SELECT v.id, v.public_id, v.status, v.error_message IS NULL AS no_error, v.finished_at IS NOT NULL AS finished, v.advisory_check_run_id AS advisory, v.gate_check_run_id AS gate, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.line=$6) AS cli_match FROM reviews v JOIN repositories r ON r.id=v.repository_id WHERE r.github_repo_id=$1 AND v.pr_number=$2 AND v.head_sha=$3 AND v.source_github_installation_id=$4 AND v.source_github_repo_id=$1 AND v.source_repo_full_name=$5 AND v.trigger_source=\'github_check_rerun\' AND v.trigger_context->>\'webhookEvent\'=\'check_run\' AND v.trigger_context->>\'webhookAction\'=\'rerequested\' AND v.trigger_context->>\'checkName\'=$7 AND v.id>$8 ORDER BY v.id LIMIT 10',
-    [repoId,input.pr,input.head,installation,input.repository,'postil CLI version '+input.version.slice('postil '.length),selected.name,watermark]);
+    'SELECT v.id, v.public_id, v.status, v.error_message IS NULL AS no_error, v.finished_at IS NOT NULL AS finished, v.advisory_check_run_id AS advisory, v.gate_check_run_id AS gate, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.line=$6) AS cli_match, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.seq=1 AND l.line=$9) AS release_match FROM reviews v JOIN repositories r ON r.id=v.repository_id WHERE r.github_repo_id=$1 AND v.pr_number=$2 AND v.head_sha=$3 AND v.source_github_installation_id=$4 AND v.source_github_repo_id=$1 AND v.source_repo_full_name=$5 AND v.trigger_source=\'github_check_rerun\' AND v.trigger_context->>\'webhookEvent\'=\'check_run\' AND v.trigger_context->>\'webhookAction\'=\'rerequested\' AND v.trigger_context->>\'checkName\'=$7 AND v.id>$8 ORDER BY v.id LIMIT 10',
+    [repoId,input.pr,input.head,installation,input.repository,'postil CLI version '+input.version.slice('postil '.length),selected.name,watermark,'postil worker release '+input.target]);
   const terminalCheck=async(id,name,publicId)=>{
     if(!exactId(Number(id)))return false;
     const check=await request('/repos/'+input.repository+'/check-runs/'+id,token);
@@ -93,7 +94,7 @@ export const remoteReviewProgram = String.raw`(async () => {
         if(allTerminal){
           let targetObserved=false;
           for(const row of rows){
-            if(row.status!=='completed'||!row.no_error||!row.cli_match)continue;
+            if(row.status!=='completed'||!row.no_error||!row.cli_match||!row.release_match)continue;
             targetObserved=true;
             if(await terminalCheck(row.advisory,'postil/review',row.public_id)&&
                await terminalCheck(row.gate,'postil/gate',row.public_id)){

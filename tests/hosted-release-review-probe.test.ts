@@ -12,18 +12,18 @@ const input = { repository: "postil-dev/postil", pr: 7, head, checkRun: 42,
 const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
 type Observation = {
-  id: number; status: string; finished: boolean; no_error: boolean; cli_match: boolean;
+  id: number; status: string; finished: boolean; no_error: boolean; cli_match: boolean; release_match: boolean;
   public_id: string; advisory: number; gate: number; repository?: string; head?: string;
 };
 const row = (id: number, changes: Partial<Observation> = {}): Observation => ({
-  id, status: "completed", finished: true, no_error: true, cli_match: true,
+  id, status: "completed", finished: true, no_error: true, cli_match: true, release_match: true,
   public_id: publicId, advisory: 201, gate: 202, ...changes,
 });
 
 async function simulate(attempts: readonly (readonly Observation[])[], options: {
   associations?: number; selectedHead?: string; checkHead?: string;
   checkExternalId?: string; previousCount?: number; rerunStatus?: number; advisoryConclusion?: string;
-  pendingPolls?: number;
+  pendingPolls?: number; executingRelease?: string;
 } = {}) {
   let now = 1800000000000;
   let rerequests = 0;
@@ -58,6 +58,8 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
         observationReads++;
         return { rows: selected.map(item => ({ ...item,
           cli_match: item.cli_match && args[5] === "postil CLI version 0.9.21",
+          release_match: item.release_match && args[8] === `postil worker release ${target}` &&
+            query.includes("l.seq=1 AND l.line=$9"),
           ...(observationReads <= (options.pendingPolls ?? 0)
             ? { status: "running", finished: false } : {}),
         })) };
@@ -91,7 +93,8 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
   };
   const process = {
     argv: ["bun", Buffer.from(JSON.stringify(input)).toString("base64")],
-    env: { DATABASE_URL: randomBytes(24).toString("hex"), GITHUB_APP_ID: "11", GITHUB_APP_PRIVATE_KEY: privateKey },
+    env: { DATABASE_URL: randomBytes(24).toString("hex"), GITHUB_APP_ID: "11", GITHUB_APP_PRIVATE_KEY: privateKey,
+      POSTIL_RELEASE_SHA: options.executingRelease ?? target },
     stdout: { write: (value: string) => { output += value; } },
     exit: () => { errors++; },
   };
@@ -121,6 +124,19 @@ describe("owned hosted release review probe", () => {
     expect(accepted.errors).toBe(0);
     expect(accepted.rerequests).toBe(1);
     expect(JSON.parse(accepted.output).reviewId).toBe(101);
+  });
+
+  test("an identical CLI version on the source worker cannot authorize target acceptance", async () => {
+    const sourceOnly = await simulate([[row(101, { release_match: false })]]);
+    expect(sourceOnly.output).toBe("");
+    expect(sourceOnly.errors).toBeGreaterThan(0);
+    const accepted = await simulate([[row(101, { release_match: false })], [row(102)]]);
+    expect(JSON.parse(accepted.output).reviewId).toBe(102);
+    expect(accepted.rerequests).toBe(2);
+    const wrongRuntime = await simulate([[row(101)]], { executingRelease: randomBytes(20).toString("hex") });
+    expect(wrongRuntime.output).toBe("");
+    expect(wrongRuntime.tokenMints).toBe(0);
+    expect(wrongRuntime.rerequests).toBe(0);
   });
 
   test("generated duplicate and reordered observations cannot borrow another attempt or head", async () => {

@@ -103,7 +103,7 @@ function main() {
           typeof actual.contract[1] !== "string" || !/^[0-9a-f]{40}$/.test(actual.contract[1]) ||
           actual.contract[2] !== "additive-publication-hosted-v1" || actual.contract[3] !== "1" ||
           typeof actual.version !== "string" || !/^postil [0-9]+\.[0-9]+\.[0-9]+$/.test(actual.version) ||
-          !/^[0-9a-f]{64}$/.test(String(actual.hash)) || actual.version === version) {
+          !/^[0-9a-f]{64}$/.test(String(actual.hash))) {
         throw new Error("source worker CLI identity is missing or ambiguous");
       }
       if (sourceContract && !sameIdentity(value, sourceContract, sourceVersion, sourceHash)) {

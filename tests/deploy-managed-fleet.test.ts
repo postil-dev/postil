@@ -46,8 +46,8 @@ if(program.includes('/api/webhooks/github')){
 }else if(program.includes('POSTIL_RELEASE_SHA')){
   const target=process.env.TEST_MODE==='target';
   const release=target?process.env.TARGET_RELEASE_SHA:process.env.SOURCE_RELEASE_SHA;
-  const version=target?'postil 0.9.21':scenario==='ambiguous-source'?'postil 0.9.21':'postil 0.9.17';
-  const hash=target?process.env.TEST_TARGET_HASH:scenario==='source-mismatch'&&id==='a4'?'b'.repeat(64):'a'.repeat(64);
+  const version=target||scenario==='same-cli-version'?'postil 0.9.21':'postil 0.9.17';
+  const hash=target||scenario==='same-cli-version'?process.env.TEST_TARGET_HASH:scenario==='source-mismatch'&&id==='a4'?'b'.repeat(64):'a'.repeat(64);
   const contract=[scenario==='worker-release'&&id==='a2'?'b'.repeat(40):release,
     process.env.SOURCE_RELEASE_SHA,'additive-publication-hosted-v1','1'];
   if(scenario==='source-compatible'&&id==='a4')contract[1]='b'.repeat(40);
@@ -106,16 +106,17 @@ describe("phased managed fleet helper", () => {
     expect(() => selectPhases([...machines.slice(0, 4), machines[0]!])).toThrow();
   });
 
-  test("source CLI identity must be distinguishable before phase one", () => {
+  test("source workers must agree on identity while allowing an unchanged CLI pin", () => {
     const observed = execute("source");
     expect(observed.code).toBe(0);
     expect(JSON.parse(observed.stdout).sourceWorkers).toEqual([
       { id: "a2", version: "postil 0.9.17", binarySha256: "a".repeat(64) },
       { id: "a4", version: "postil 0.9.17", binarySha256: "a".repeat(64) },
     ]);
-    const ambiguous = execute("source", "ambiguous-source");
-    expect(ambiguous.code).not.toBe(0);
-    expect(ambiguous.error).toContain("phase probe failed");
+    const unchanged = execute("source", "same-cli-version");
+    expect(unchanged.code, unchanged.error).toBe(0);
+    expect(JSON.parse(unchanged.stdout).sourceWorkers.every((worker: { binarySha256: string }) =>
+      worker.binarySha256 === targetHash)).toBe(true);
     expect(execute("source", "source-mismatch").code).not.toBe(0);
   });
 
