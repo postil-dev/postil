@@ -309,7 +309,9 @@ describe("release database connection", () => {
     expect(deployWorkflow).toContain("additive-publication-hosted-v1");
     expect(deployWorkflow).toContain("Verify compatible source fleet");
     expect(deployWorkflow).not.toContain("--skip-release-command");
-    expect(deployWorkflow).toContain('flyctl machine update "${id}"');
+    expect(deployWorkflow).toContain("bun scripts/restore-managed-fleet.ts same-job");
+    expect(await readFile(join(root, "scripts/restore-managed-fleet.ts"), "utf8"))
+      .toContain('"flyctl", "machine", "update"');
     expect(deployWorkflow).toContain("bun run jobs:activate-release");
     expect(deployWorkflow).not.toContain("jobs:activate-release --maintenance");
     expect(ciWorkflow).toContain("bun run jobs:activate-release --maintenance");
@@ -345,7 +347,7 @@ describe("release database connection", () => {
       "github.event_name != 'workflow_run'",
     );
     expect(productionMonitorWorkflow).toContain(
-      "needs.release-recovery.outputs.clear == 'true'",
+      "needs.release-recovery.outputs.fleet-clear == 'true'",
     );
     expect(productionMonitorWorkflow).toContain(
       "jq -ce -f scripts/verify-managed-fleet.jq",

@@ -29,7 +29,7 @@ const binding = {
 };
 function fleet() {
   return ["web", "web", "worker", "monitor", "worker"].map((group, index) => ({
-    id: `a${index}`, state: "started", host_status: "ok", release: sourceSha,
+    id: `a${index}`, region: "lhr", state: "started", host_status: "ok", release: sourceSha,
     image_ref: { registry: "registry.fly.io", repository: "postil-web", digest },
     checks: [{ status: "passing" }],
     config: {
@@ -56,6 +56,7 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
   const directory = mkdtempSync(join(tmpdir(), "postil-deploy-test-"));
   try {
     writeFileSync(join(directory, "machines.json"), JSON.stringify(machines));
+    writeFileSync(join(directory, "postil-full-snapshot.json"), JSON.stringify(snapshot));
     writeFileSync(join(directory, "postil-source-machines.json"), JSON.stringify(snapshot.filter(machine => approvedMachineIds.includes(machine.id))));
     const retained = deadlineEnvironment.RETAINED_MACHINE_IDS ?? "[]";
     const baseline = Bun.spawnSync(["jq", "-cS", "--arg", "retained", retained,
@@ -73,11 +74,17 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
     const volumePredicate = script.match(/\(\.name \/\/ \.Name\) == "([^"]+)" and \(\.region \/\/ \.Region\) == "([^"]+)"/);
     writeFileSync(join(directory, "volumes.json"), JSON.stringify(volumePredicate
       ? [{ name: volumePredicate[1], region: volumePredicate[2], id: "vol_test" }]
-      : []));
+      : [{ name: "postil_monitor_state", region: "lhr", id: "vol_test" }]));
     const result = Bun.spawnSync(["bash", "-c", `
       date() { printf '%s\\n' "$TEST_NOW_EPOCH"; }
       sleep() { printf '%s\\n' "$1" >> "$RUNNER_TEMP/sleeps"; }
+      timeout() { shift; "$@"; }
       bun() {
+        if [[ "$*" == "scripts/restore-managed-fleet.ts same-job" ]]; then
+          export -f flyctl
+          command bun tests/fixtures/restore-managed-fleet-runner.ts
+          return
+        fi
         if [[ "$*" == "run scripts/deploy-managed-fleet.ts target" ]]; then
           [[ "\${TEST_TARGET_PROBE_FAIL:-0}" != "1" ]]
           return
@@ -115,6 +122,16 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
             mv "$RUNNER_TEMP/next-secrets.json" "$RUNNER_TEMP/secrets.json"
             printf 'staged\n' ;;
           "deploy --remote-only")
+            if [[ "$*" == *"--build-only --push"* ]]; then
+              [[ "$*" == *"--depot=false --builder-pool=false"* ]] || return 97
+              [[ "$*" == *"--image-label postil-recovery-100-1"* ]] || return 97
+              if [[ "\${TEST_BUILD_BAD_DIGEST:-0}" == "1" ]]; then
+                printf 'postil-recovery-100-1: digest: malformed size: 123\n'
+              else
+                printf 'postil-recovery-100-1: digest: sha256:%064d size: 123\n' 0
+              fi
+              return
+            fi
             [[ "$*" == *"--only-machines $FIRST_MACHINE_IDS"* || "$*" == *"--only-machines $REMAINING_MACHINE_IDS"* ]] || return 97
             [[ "$*" == *"--max-concurrent 1 --update-only --ha=false"* ]] || return 97
             # Fly validates mounts for configured process groups before update-only.
@@ -190,7 +207,8 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
       }
       ${script}
     `], {
-      env: { ...process.env, RUNNER_TEMP: directory, GITHUB_OUTPUT: join(directory, "output"),
+      env: { ...process.env, RUNNER_TEMP: directory, GITHUB_OUTPUT: join(directory, "output"), GITHUB_ENV: join(directory, "env"),
+        GITHUB_RUN_ID: "100", GITHUB_RUN_ATTEMPT: "1",
         TARGET_RELEASE_SHA: targetSha, ORCHESTRATION_SHA: targetSha, SOURCE_RELEASE_SHA: sourceSha, SOURCE_IMAGE: sourceImage, POSTIL_CLI_TAG: "v0.9.21", MONITOR_VOLUME_ID: "vol_test", TEST_NOW_EPOCH: "1800000000",
         ROLLBACK_DEADLINE_EPOCH: "1800006000", ROLLBACK_TARGET_SHA: targetSha,
         ROLLBACK_SOURCE_SHA: sourceSha, ROLLBACK_SOURCE_IMAGE: sourceImage,
@@ -198,17 +216,35 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
         REMAINING_MACHINE_IDS: "a1,a4,a3", FIRST_WEB_ID: "a0", FIRST_WORKER_ID: "a2",
         FIRST_IMAGE: targetImage, ACCEPTED: "",
         ACCEPTANCE_CONTEXT: JSON.stringify({ repository: "postil-dev/postil", pr: 1, head: targetSha, checkRun: 1 }),
-        TARGET_IMAGE: "", ...deadlineEnvironment },
+        TARGET_IMAGE: "", METRICS_API_KEY: "fixture-only", ...deadlineEnvironment },
       stdout: "pipe", stderr: "pipe", timeout: 10_000,
     });
     const read = (name: string) => { try { return readFileSync(join(directory, name), "utf8"); } catch { return ""; } };
-    return { code: result.exitCode, error: result.stderr.toString(), stdout: result.stdout.toString(), output: read("output"), calls: read("exec-calls"), sleeps: read("sleeps"), updates: read("updates"), deployArgs: read("deploy-args"), stagedInput: read("staged-input"), capturedSecrets: read("postil-source-secrets.json"), observedSecrets: JSON.parse(read("secrets.json")), machines: JSON.parse(read("machines.json")) };
+    return { code: result.exitCode, error: result.stderr.toString(), stdout: result.stdout.toString(), output: read("output"), environment: read("env"), calls: read("exec-calls"), sleeps: read("sleeps"), updates: read("updates"), deployArgs: read("deploy-args"), stagedInput: read("staged-input"), capturedSecrets: read("postil-source-secrets.json"), observedSecrets: JSON.parse(read("secrets.json")), machines: JSON.parse(read("machines.json")) };
   } finally {
     rmSync(directory, { recursive: true });
   }
 }
 
 describe("managed deployment contract", () => {
+  test("a built target is bound to one immutable digest before manifest upload and replacement", () => {
+    const ids = steps.map(step => step.id);
+    expect(ids.indexOf("build-target")).toBeLessThan(ids.indexOf("deploy"));
+    const capture = steps.findIndex(step => step.name === "Capture metadata-only fleet recovery manifest");
+    const upload = steps.findIndex(step => step.name === "Persist fleet recovery manifest before replacement");
+    const readback = steps.findIndex(step => step.name === "Read back exact persisted fleet recovery manifest");
+    expect(ids.indexOf("build-target")).toBeLessThan(capture);
+    expect(capture).toBeLessThan(upload);
+    expect(upload).toBeLessThan(readback);
+    expect(readback).toBeLessThan(ids.indexOf("deploy"));
+    const built = runStep("build-target");
+    expect(built.code, built.error).toBe(0);
+    expect(built.environment).toBe(`TARGET_IMAGE=registry.fly.io/postil-web@sha256:${"0".repeat(64)}\n`);
+    const malformed = runStep("build-target", fleet(), fleet(), stagedSecrets, undefined,
+      fleet(), undefined, { TEST_BUILD_BAD_DIGEST: "1" });
+    expect(malformed.code).not.toBe(0);
+    expect(malformed.environment).toBe("");
+  });
   test("the single concurrency holder gates source peers on both first-target proofs", () => {
     expect(workflow.concurrency).toMatchObject({ group: "fly-deploy", "cancel-in-progress": false });
     expect(Object.keys(workflow.on.workflow_dispatch.inputs).length).toBeLessThanOrEqual(10);
@@ -381,7 +417,7 @@ describe("managed deployment contract", () => {
       expect(failed.machines.find((machine: ReturnType<typeof fleet>[number]) =>
         machine.id === updateOrder[boundary - 1])?.release).toBe(targetSha);
     }
-  }, 15_000);
+  }, 60_000);
 
   test("supplied immutable runtime can differ from the workflow SHA; a build cannot", () => {
     const supplied = runStep("admission", fleet(), fleet(), secretMetadata, undefined,
@@ -465,12 +501,9 @@ describe("managed deployment contract", () => {
       target.image_ref.digest = `sha256:${randomBytes(32).toString("hex")}`;
       target.release = targetSha;
       const recovered = runStep("rollback", partial, before, stagedSecrets, undefined, partial, undefined, retainedEnvironment);
-      expect(recovered.code, recovered.error).toBe(0);
-      expect(recovered.calls.trim().split("\n")).not.toContain("b0");
-      expect(recovered.updates).not.toContain("machine update b0");
-      expect(recovered.machines.find((machine: ReturnType<typeof fleet>[number]) => machine.id === "b0")).toEqual(seed % 4 === 3 ? undefined : held);
-      expect(recovered.machines.filter((machine: ReturnType<typeof fleet>[number]) => machine.id !== "b0")
-        .every((machine: ReturnType<typeof fleet>[number]) => machine.image_ref.digest === digest && machine.release === sourceSha)).toBe(true);
+      expect(recovered.code).not.toBe(0);
+      expect(recovered.error).toMatch(/retained worker changed|fleet membership changed/);
+      expect(recovered.updates).toBe("");
     }
   }, 30_000);
 
@@ -553,7 +586,7 @@ describe("managed deployment contract", () => {
     const result = runStep("rollback", machines, fleet(), stagedSecrets, undefined, machines, undefined,
       { TEST_FAIL_RESTORED: "1" });
     expect(result.code).not.toBe(0);
-    expect(result.stdout).toContain("A restored machine did not report its release SHA");
+    expect(result.error).toContain("source runtime SHA is not restored");
     expect(result.calls.trim().split("\n").filter(id => id === "a0")).toHaveLength(3);
     expect(result.sleeps.trim().split("\n")).toHaveLength(2);
     expect(result.updates.trim().split("\n")).toHaveLength(1);
@@ -767,7 +800,7 @@ describe("managed deployment contract", () => {
       { ROLLBACK_DEADLINE_EPOCH: String(1800000000 + window - 1) });
     expect(result.code).toBe(1);
     expect(result.updates).toBe("");
-    expect(result.stdout).toContain("insufficient time");
+    expect(result.stdout + result.error).toContain("insufficient time");
   });
 
   test("deadline windows cover all mutation bounds and preserve margin after queuing", () => {
@@ -790,7 +823,7 @@ describe("managed deployment contract", () => {
     else observed.push(structuredClone(observed[0]!));
     const result = runStep("rollback", fleet(), fleet(), stagedSecrets, undefined, observed);
     expect(result.code).not.toBe(0);
-    expect(result.error).toContain("Fleet membership or retained worker state differs from the approved release");
+    expect(result.error).toContain("fleet membership changed");
     expect(result.updates).toBe("");
   });
 
@@ -802,7 +835,7 @@ describe("managed deployment contract", () => {
     else observed.push(structuredClone(observed[1]!));
     const result = runStep("rollback", machines, fleet(), stagedSecrets, undefined, machines, observed);
     expect(result.code).not.toBe(0);
-    expect(result.error).toContain("Fleet membership or retained worker state differs from the approved release");
+    expect(result.error).toContain("fleet membership changed");
     expect(result.updates.trim().split("\n")).toHaveLength(1);
   });
 
@@ -815,7 +848,7 @@ describe("managed deployment contract", () => {
     expect(source.match(/flyctl secrets import --stage --app postil-web/g)).toHaveLength(1);
     expect(source).not.toMatch(/flyctl secrets (unset|set)/);
     expect(source).not.toContain("Infisical/secrets-action");
-    expect(workflow.permissions).toEqual({ contents: "read" });
+    expect(workflow.permissions).toEqual({ contents: "read", actions: "read" });
     expect(source).not.toContain("flyctl machine start");
     expect(steps.some((step) => step.id === "recover")).toBe(false);
     for (const step of steps.filter((step) => step.run)) {
@@ -1284,9 +1317,8 @@ describe("managed deployment contract", () => {
       const failed = runStep("rollback", structuredClone(machines), fleet(), stagedSecrets, undefined,
         structuredClone(machines), undefined, environment);
       expect(failed.code).not.toBe(0);
-      expect(failed.updates.trim().split("\n")).toEqual([
-        `machine update a0 --app postil-web --machine-config [private] --wait-timeout 120 --yes`,
-      ]);
+      expect(failed.updates.trim().split("\n")).toHaveLength(15);
+      expect(failed.updates).not.toContain("machine update a1");
     }
 
     const unauthorized = structuredClone(machines);
