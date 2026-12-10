@@ -316,7 +316,7 @@ export async function watchdogPass(
     findingFeedbackDigestPeriodEnd(now),
   );
   await scheduleReviewFeedbackReconciliationJobs(pool, now);
-  await expireDiagnostics(pool).catch(() => {
+  await expireDiagnostics().catch(() => {
     console.error("diagnostic archive expiry failed");
   });
   if (scheduledFeedbackReconciliations > 0) {
