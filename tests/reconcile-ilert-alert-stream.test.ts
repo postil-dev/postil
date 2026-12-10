@@ -61,6 +61,28 @@ const canaryOptions = {
 };
 
 describe("iLert webhook-action reconciliation", () => {
+  test("accepts raw and Bearer-prefixed management credentials", async () => {
+    for (const apiKey of [API_KEY, ` Bearer ${API_KEY} `]) {
+      const requests: Request[] = [];
+      const result = await reconcileIlertAlertAction({
+        ...reconcileOptions,
+        apiKey,
+        dryRun: true,
+        fetchFn: async (input, init) => {
+          const request = new Request(input, init);
+          requests.push(request);
+          if (request.headers.get("authorization") !== `Bearer ${API_KEY}`) {
+            return new Response(null, { status: 401 });
+          }
+          return Response.json(new URL(request.url).pathname.startsWith("/api/alert-sources/") ? SOURCE : []);
+        },
+      });
+      expect(result).toEqual({ actionId: null, operation: "create" });
+      expect(requests.length).toBeGreaterThan(1);
+      expect(requests.every((request) => request.method === "GET")).toBe(true);
+    }
+  });
+
   test("shares the receiver-secret contract with deployment validation", async () => {
     expect(validWebhookSecret(WEBHOOK_SECRET)).toBe(true);
     expect(validWebhookSecret("x".repeat(32))).toBe(false);

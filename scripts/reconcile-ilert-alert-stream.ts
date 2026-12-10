@@ -1375,6 +1375,10 @@ async function event(
   }
 }
 
+function managementAuthorization(apiKey: string): string {
+  return `Bearer ${apiKey.trim().replace(/^Bearer\s+/i, "").trim()}`;
+}
+
 async function management(
   fetchFn: Fetch,
   apiKey: string,
@@ -1392,7 +1396,7 @@ async function management(
       ...init,
       headers: {
         accept: "application/json",
-        authorization: `Bearer ${apiKey}`,
+        authorization: managementAuthorization(apiKey),
         ...(init.body ? { "content-type": "application/json" } : {}),
       },
     },
@@ -1417,7 +1421,7 @@ async function resolveAlertById(
     `${API_BASE}/alerts/${encodeURIComponent(alertId)}/resolve`,
     {
       method: "PUT",
-      headers: { accept: "application/json", authorization: `Bearer ${options.apiKey}` },
+      headers: { accept: "application/json", authorization: managementAuthorization(options.apiKey) },
     },
     options.deadline,
     options.sleep,
@@ -1958,7 +1962,7 @@ async function loadIntegrationBoundAlertSource(
     const response = await requestWithRetry(
       fetchFn,
       `${API_BASE}/alert-sources/${encodeURIComponent(sourceId)}`,
-      { headers: { accept: "application/json", authorization: `Bearer ${apiKey}` } },
+      { headers: { accept: "application/json", authorization: managementAuthorization(apiKey) } },
       deadline,
       sleep,
       true,
@@ -1984,7 +1988,7 @@ async function loadManagementBoundAlertSource(
     const response = await requestWithRetry(
       fetchFn,
       `${API_BASE}/alert-sources/${encodeURIComponent(sourceId)}`,
-      { headers: { accept: "application/json", authorization: `Bearer ${apiKey}` } },
+      { headers: { accept: "application/json", authorization: managementAuthorization(apiKey) } },
       deadline,
       sleep,
       true,
