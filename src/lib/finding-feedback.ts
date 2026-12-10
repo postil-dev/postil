@@ -7,6 +7,7 @@ import { getInstallationToken } from "@/lib/github/app-auth";
 import { verifyLiveGithubAdmin } from "@/lib/github/approval-actor";
 import {
   GitHubHttpError,
+  getPullRequestReviewContext,
   listPullRequestReviewCommentReactions,
 } from "@/lib/github/checks";
 import type { DismissalReasonTag } from "@/lib/mentions";
@@ -303,6 +304,7 @@ export async function reconcileFindingFeedbackReactions(
     findingPublicationId: schema.findingPublications.id,
     githubCommentId: schema.findingPublications.githubCommentId,
     repoFullName: schema.repositories.fullName,
+    prNumber: schema.reviews.prNumber,
     installationId: schema.installations.githubInstallationId,
     installationAccountType: schema.installations.accountType,
     orgId: schema.installations.orgId,
@@ -335,13 +337,41 @@ export async function reconcileFindingFeedbackReactions(
         !Number.isSafeInteger(githubCommentId) || githubCommentId <= 0 ||
         !Number.isSafeInteger(row.installationId) || row.installationId <= 0 ||
         !Number.isSafeInteger(row.orgId) || row.orgId == null || row.orgId <= 0 ||
-        !Number.isSafeInteger(row.prAuthorGithubId) || row.prAuthorGithubId == null || row.prAuthorGithubId <= 0 ||
-        typeof row.prAuthorLogin !== "string" || !isGithubLogin(row.prAuthorLogin)) {
+        !Number.isSafeInteger(row.prNumber) || row.prNumber <= 0 ||
+        !row.repoFullName ||
+        (row.prAuthorGithubId !== null &&
+          (!Number.isSafeInteger(row.prAuthorGithubId) || row.prAuthorGithubId <= 0)) ||
+        (row.prAuthorLogin !== null && !isGithubLogin(row.prAuthorLogin))) {
       throw new Error("published finding feedback reconciliation identity is unavailable");
     }
     const orgId = row.orgId;
     const deadline = AbortSignal.timeout(RECONCILIATION_DEADLINE_MS);
     const token = await getInstallationToken(row.installationId, deadline);
+    let prAuthorGithubId = row.prAuthorGithubId;
+    let prAuthorLogin = row.prAuthorLogin;
+    if (prAuthorGithubId === null || prAuthorLogin === null) {
+      let context;
+      try {
+        context = await getPullRequestReviewContext(
+          token, row.repoFullName, row.prNumber, deadline,
+        );
+      } catch (error) {
+        // A missing PR is not a missing published comment; keep retry bookkeeping.
+        if (error instanceof GitHubHttpError && error.status === 404) {
+          throw new Error("published finding feedback reconciliation identity is unavailable");
+        }
+        throw error;
+      }
+      if (typeof context.authorGithubId !== "number" ||
+          !Number.isSafeInteger(context.authorGithubId) || context.authorGithubId <= 0 ||
+          typeof context.authorLogin !== "string" || !isGithubLogin(context.authorLogin) ||
+          (prAuthorGithubId !== null && prAuthorGithubId !== context.authorGithubId) ||
+          (prAuthorLogin !== null && prAuthorLogin !== context.authorLogin)) {
+        throw new Error("published finding feedback reconciliation identity is unavailable");
+      }
+      prAuthorGithubId = context.authorGithubId;
+      prAuthorLogin = context.authorLogin;
+    }
     const reactions = await listPullRequestReviewCommentReactions(
       token,
       row.repoFullName,
@@ -356,7 +386,7 @@ export async function reconcileFindingFeedbackReactions(
     );
     const adminActors = new Map<string, typeof eligibleReactions[number]["user"]>();
     for (const reaction of eligibleReactions) {
-      if (reaction.user.id !== row.prAuthorGithubId) {
+      if (reaction.user.id !== prAuthorGithubId) {
         const cacheKey = `${reaction.user.id}:${reaction.user.login.toLowerCase()}`;
         if (
           adminActors.has(cacheKey) ||
@@ -382,7 +412,7 @@ export async function reconcileFindingFeedbackReactions(
       },
     );
     for (const reaction of eligibleReactions) {
-      const isAuthor = reaction.user.id === row.prAuthorGithubId;
+      const isAuthor = reaction.user.id === prAuthorGithubId;
       const cacheKey = `${reaction.user.id}:${reaction.user.login.toLowerCase()}`;
       const allowed = isAuthor || eligible.get(cacheKey) === true;
       if (!allowed) continue;
@@ -393,8 +423,8 @@ export async function reconcileFindingFeedbackReactions(
         content: reaction.content,
         actorGithubId: reaction.user.id,
         actorLogin: reaction.user.login,
-        prAuthorGithubId: row.prAuthorGithubId,
-        prAuthorLogin: row.prAuthorLogin,
+        prAuthorGithubId,
+        prAuthorLogin,
         observedAt: reaction.createdAt,
       })) captured += 1;
     }
