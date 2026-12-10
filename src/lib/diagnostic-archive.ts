@@ -157,7 +157,7 @@ export async function diagnosticMetadata(organizationId: number, pool: Pick<Pool
   return result.rows[0] ?? null;
 }
 
-/** Private operator action; exact GitHub organization identity is required. */
+/** Private operator action; exact GitHub account identity is required. */
 export async function enableDiagnosticConsent(slug: string,
   githubOrganizationId: number, pool: Pick<Pool, "query"> = getPool()): Promise<boolean> {
   if (!validId(githubOrganizationId)) throw new Error("invalid diagnostic organization");
@@ -167,7 +167,7 @@ export async function enableDiagnosticConsent(slug: string,
      SELECT id,github_org_id,true,1 FROM organizations
      WHERE lower(slug)=lower($1) AND github_org_id=$2
        AND EXISTS (SELECT 1 FROM installations i
-         WHERE i.org_id=organizations.id AND i.account_type='Organization')
+         WHERE i.org_id=organizations.id AND i.account_type IN ('Organization','User'))
      ON CONFLICT (organization_id) DO UPDATE SET enabled=true,
        generation=diagnostic_archive_consents.generation +
          CASE WHEN diagnostic_archive_consents.enabled

@@ -57,6 +57,9 @@ describe("scoped diagnostic archive", () => {
     expect(await captureDiagnostic(identity(), "review_input", "before", { code: "example" }, pool)).toBe(false);
     expect(await enableDiagnosticConsent("fictional-review-org", githubOrg, pool)).toBe(true);
     expect(await enableDiagnosticConsent("fictional-review-org", githubOrg + 8, pool)).toBe(false);
+    await pool.query("UPDATE installations SET account_type='User' WHERE id=$1", [installationId]);
+    expect(await enableDiagnosticConsent("fictional-review-org", githubOrg, pool)).toBe(true);
+    await pool.query("UPDATE installations SET account_type='Organization' WHERE id=$1", [installationId]);
     expect(await captureDiagnostic({ ...identity(), reviewId: reviewId + 100 }, "review_input", "foreign-review", "x", pool)).toBe(false);
     expect(await captureDiagnostic({ ...identity(), reviewPublicId: "00000000-0000-0000-0000-000000000001" }, "review_input", "foreign-public", "x", pool)).toBe(false);
     const oldGeneration = await diagnosticGeneration(firstOrg, pool);
