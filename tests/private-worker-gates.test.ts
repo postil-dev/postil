@@ -91,15 +91,30 @@ describe("private repository worker defense in depth", () => {
     );
   });
 
-  test("private author enforcement activates only after the managed fleet replacement", () => {
+  test("private author maintenance remains separate from managed fleet replacement", () => {
     const deploy = readFileSync(".github/workflows/deploy.yml", "utf8");
     const activation = readFileSync("scripts/activate-release-jobs.ts", "utf8");
+    const deactivation = readFileSync(
+      "scripts/deactivate-hosted-inference.ts",
+      "utf8",
+    );
     expect(deploy.indexOf("Deploy managed fleet")).toBeLessThan(
       deploy.indexOf(
-        "Verify and activate release capabilities after fleet replacement",
+        "Verify additive release preparation",
       ),
     );
+    expect(deploy).toContain('"bun run jobs:activate-release"');
+    expect(deploy).not.toContain("jobs:activate-release --maintenance");
     expect(activation).toContain("activatePrivateReviewAuthorIdentity");
+    expect(activation.indexOf("activatePublicationLifecycleRelease")).toBeLessThan(
+      activation.indexOf("activateReleaseJobs"),
+    );
+    expect(deactivation).toContain("standalone release deactivation is unsupported");
+    expect(deactivation).not.toContain("prepareManagedReleaseCapabilities");
+    expect(deactivation).not.toContain(
+      "deactivatePublicationLifecycleRelease",
+    );
+    expect(deactivation).not.toContain("deactivateHostedInferenceRelease");
   });
 
   test("disabled hosted inference stops before reservation, config fetch, or CLI spawn", () => {
@@ -147,6 +162,115 @@ describe("private repository worker defense in depth", () => {
     expect(guardBody).not.toContain("createCheckRun");
     expect(guardBody).not.toContain("postReview");
     expect(guardBody).not.toContain("failCheckRuns");
+  });
+
+  test("release-dark publication lifecycle stops every review before recovery or forge access", () => {
+    const source = readFileSync("src/worker/review.ts", "utf8");
+    const start = source.indexOf("export async function runReviewJob");
+    const lifecycleGate = source.indexOf(
+      "await publicationLifecycleReleaseActivated(getPool())",
+      start,
+    );
+    const recovery = source.indexOf("await resumeStagedReviewCompletion", start);
+    const token = source.indexOf("getInstallationToken(payload.installationId", start);
+
+    expect(lifecycleGate).toBeGreaterThan(start);
+    expect(lifecycleGate).toBeLessThan(recovery);
+    expect(lifecycleGate).toBeLessThan(token);
+    expect(source.slice(lifecycleGate, recovery)).toContain(
+      "throw new HostedInferenceReleaseDarkError(releaseSha)",
+    );
+  });
+
+  test("publication lifecycle exclusion uses transaction-scoped advisory locks", () => {
+    const rollout = readFileSync("src/lib/release-job-rollout.ts", "utf8");
+    const sharedStart = rollout.indexOf(
+      "export async function withPublicationLifecycleReleaseActive",
+    );
+    const sharedEnd = rollout.indexOf(
+      "export async function deactivatePublicationLifecycleRelease",
+      sharedStart,
+    );
+    const activationStart = rollout.indexOf(
+      "export async function activatePublicationLifecycleRelease",
+    );
+    const activationEnd = rollout.indexOf(
+      "function normalizedReleaseSha",
+      activationStart,
+    );
+    const decisions = readFileSync("src/lib/finding-approvals.ts", "utf8");
+    const database = readFileSync("src/lib/db-transaction.ts", "utf8");
+    const lifecycleLock = readFileSync(
+      "src/lib/publication-lifecycle-lock.ts",
+      "utf8",
+    );
+    const exclusiveLockStart = rollout.indexOf(
+      "async function lockPublicationLifecycleExclusive",
+    );
+    const exclusiveLockEnd = rollout.indexOf(
+      "export class PublicationLifecycleReleaseDarkError",
+      exclusiveLockStart,
+    );
+    const deactivationStart = rollout.indexOf(
+      "export async function deactivatePublicationLifecycleRelease",
+    );
+    const deactivationEnd = rollout.indexOf(
+      "async function darkenPublicationLifecycle",
+      deactivationStart,
+    );
+    const decisionStart = decisions.indexOf(
+      "export async function withReviewDecisionScopeLock",
+    );
+    const decisionEnd = decisions.indexOf(
+      "export async function lockReviewDecisionScopeById",
+      decisionStart,
+    );
+
+    const shared = rollout.slice(sharedStart, sharedEnd);
+    const activation = rollout.slice(activationStart, activationEnd);
+    const exclusiveLock = rollout.slice(exclusiveLockStart, exclusiveLockEnd);
+    const deactivation = rollout.slice(deactivationStart, deactivationEnd);
+    const decision = decisions.slice(decisionStart, decisionEnd);
+    expect(lifecycleLock).toContain("pg_advisory_xact_lock_shared");
+    expect(shared).toContain("withPinnedDatabaseTransaction");
+    expect(shared).toContain("lockPublicationLifecycleShared(transaction)");
+    expect(shared).toContain("operation(transaction, client)");
+    expect(shared).not.toContain("drizzle(pool");
+    expect(shared).not.toContain("pg_advisory_lock_shared");
+    expect(shared).not.toContain("pg_advisory_unlock_shared");
+    expect(activation).toContain("lockPublicationLifecycleExclusive(client)");
+    expect(exclusiveLock).toContain("pg_advisory_xact_lock");
+    expect(exclusiveLock).not.toContain("pg_try_advisory_xact_lock");
+    expect(exclusiveLock).toContain("PUBLICATION_LIFECYCLE_LOCK_TIMEOUT_MS");
+    expect(exclusiveLock).toContain("set_config('lock_timeout', $1, true)");
+    expect(exclusiveLock).toContain("ROLLBACK TO SAVEPOINT");
+    expect(exclusiveLock).not.toContain("pg_terminate_backend");
+    expect(rollout).toContain(
+      "waitForLegacyPublicationLifecycleOperations(client)",
+    );
+    expect(
+      deactivation.indexOf("waitForLegacyPublicationLifecycleOperations(client)"),
+    ).toBeLessThan(
+      deactivation.indexOf("lockPublicationLifecycleExclusive(client)"),
+    );
+    expect(rollout).toContain("kind = 'gate-state-sync'");
+    expect(rollout).toContain("status = 'running'");
+    expect(exclusiveLock).not.toContain("pg_stat_activity");
+    expect(exclusiveLock).toContain("publication lifecycle lock did not quiesce");
+    expect(activation).toContain("client.release(releaseError)");
+    expect(activation).not.toContain('query("ROLLBACK").catch');
+    expect(activation).not.toContain("pg_advisory_unlock");
+    expect(decision).toContain("withPinnedDatabaseTransaction");
+    expect(decision).toContain("lockPublicationLifecycleShared(transaction)");
+    expect(decision).toContain("lockReviewDecisionScopeById");
+    expect(decision.indexOf("lockPublicationLifecycleShared(transaction)")).toBeLessThan(
+      decision.indexOf("lockReviewDecisionScopeById"),
+    );
+    expect(decision).not.toContain("pg_advisory_lock(");
+    expect(decision).not.toContain("pg_advisory_unlock(");
+    expect(database).toContain("clientDatabase.transaction");
+    expect(database).toContain("client.release(releaseError)");
+    expect(database).toContain("bodyFailed && error === bodyError");
   });
 
   test("respond honors entitlement and release activation before tokens or provider access", () => {
@@ -229,6 +353,12 @@ describe("private repository worker defense in depth", () => {
     expect(args.indexOf('"--publish"')).toBeGreaterThan(
       args.indexOf('"github"'),
     );
+    expect(args.indexOf('"--defer-gate-check"')).toBeGreaterThan(
+      args.indexOf('"--publish"'),
+    );
+    expect(args.indexOf('"--defer-gate-check"')).toBeLessThan(
+      args.indexOf('"--repo"'),
+    );
     expect(args.indexOf('"--publish"')).toBeLessThan(args.indexOf('"--repo"'));
     expect(args).not.toContain('"--no-post"');
   });
@@ -246,66 +376,139 @@ describe("private repository worker defense in depth", () => {
     expect(cliEnv).not.toContain("payload.githubRepoId");
   });
 
-  test("hosted review cannot persist completion before forge publication is verified", () => {
+  test("hosted review terminalizes before publishing the exact gate verdict", () => {
     const source = readFileSync("src/worker/review.ts", "utf8");
     const reviewStart = source.indexOf("export async function runReviewJob");
     const cliCompletion = source.indexOf(
       "const result = await runCli",
       reviewStart,
     );
-    const publication = source.indexOf("await Promise.all([", cliCompletion);
-    const verification = source.indexOf("verifyCompletedCheckRun", publication);
-    const persistence = source.indexOf(
-      "const completion = await persistReviewCompletionWithGateMode",
+    const staging = source.indexOf(
+      "const staged = await stageReviewCompletionCandidate",
+      cliCompletion,
+    );
+    const verification = source.indexOf("verifyCompletedCheckRun", staging);
+    const finalization = source.indexOf(
+      "const completion = await finalizeStagedReviewCompletionWithGateMode",
       verification,
     );
-
-    expect(publication).toBeGreaterThan(cliCompletion);
-    expect(verification).toBeGreaterThan(publication);
-    expect(persistence).toBeGreaterThan(verification);
-    expect(source.slice(publication, persistence)).toContain(
-      'reviewLog.line("forge check-runs verified completed by the CLI")',
+    const lifecycleReconciliation = source.indexOf(
+      "const observationCount = await reconcileReviewPublicationLifecycle",
+      finalization,
     );
-    expect(source.slice(publication, persistence)).toContain(
+    const gatePublication = source.indexOf(
+      'reviewLog.line("durable gate synchronization queued from stored review truth")',
+      lifecycleReconciliation,
+    );
+    const lifecycleHelperStart = source.indexOf(
+      "async function reconcileReviewPublicationLifecycle",
+    );
+    const lifecycleHelperEnd = source.indexOf(
+      "export async function resumeStagedReviewCompletion",
+      lifecycleHelperStart,
+    );
+    const lifecycleHelper = source.slice(lifecycleHelperStart, lifecycleHelperEnd);
+
+    expect(staging).toBeGreaterThan(cliCompletion);
+    expect(verification).toBeGreaterThan(staging);
+    expect(finalization).toBeGreaterThan(verification);
+    expect(lifecycleReconciliation).toBeGreaterThan(finalization);
+    expect(gatePublication).toBeGreaterThan(lifecycleReconciliation);
+    expect(lifecycleHelper).toContain("withReviewDecisionScopeLock");
+    expect(lifecycleHelper.indexOf("applyPublicationThreadObservations")).toBeLessThan(
+      lifecycleHelper.indexOf("completeReviewPublicationLifecycle"),
+    );
+    expect(source.slice(staging, finalization)).toContain(
+      'reviewLog.line("review result and publication receipt staged durably")',
+    );
+    expect(source.slice(verification, finalization)).toContain(
+      'reviewLog.line("forge advisory check-run verified completed by the CLI")',
+    );
+    expect(source.slice(verification, finalization)).toContain(
       '"GitHub review publication could not be verified"',
     );
-    expect(source.slice(publication, persistence)).toContain(
+    expect(source.slice(verification, finalization)).toContain(
       "{ cause: error }",
+    );
+    expect(source.slice(finalization, lifecycleReconciliation)).toContain(
+      "queueGateStateSync: false",
+    );
+    expect(source.slice(lifecycleReconciliation, gatePublication)).toContain(
+      'triggerQueueDrain("gate-state-sync")',
     );
   });
 
-  test("advisory organizations neutralize the CLI gate result before verification", () => {
+  test("publication recovery retries the exact gate after database completion", () => {
     const source = readFileSync("src/worker/review.ts", "utf8");
-    const completion = source.indexOf("receiptUsageForRace = receiptUsage");
-    const verification = source.indexOf("await Promise.all([", completion);
-    const advisory = source.slice(completion, verification);
+    const recoveryStart = source.indexOf(
+      "async function resumeStagedReviewCompletion",
+    );
+    const recoveryEnd = source.indexOf("export async function runReviewJob", recoveryStart);
+    const recovery = source.slice(recoveryStart, recoveryEnd);
 
-    expect(advisory).toContain("if (!gateEnabled)");
-    expect(advisory).toContain('"neutral"');
-    expect(advisory).toContain('"Postil gate is advisory"');
-    expect(source.slice(verification, source.indexOf("const completion =", verification)))
-      .toContain(": \"neutral\"");
+    expect(recovery).toContain('stagedReview.status !== "running"');
+    expect(recovery).toContain('stagedReview.status !== "completed"');
+    expect(recovery).toContain('if (stagedReview.status === "running")');
+    expect(recovery).toContain("queueGateStateSync: false");
+    expect(recovery).toContain("await reconcileReviewPublicationLifecycle");
+    expect(recovery).toContain('triggerQueueDrain("gate-state-sync")');
+    expect(recovery).toContain("const detailsUrl = reviewDetailsUrl(");
+    expect(recovery).toContain("stagedReview.publicId");
+    expect(recovery).not.toContain("await completeExpectedCheckRun");
+  });
+
+  test("advisory organizations derive a neutral exact gate verdict", () => {
+    const source = readFileSync("src/worker/review.ts", "utf8");
+    const reviewStart = source.indexOf("export async function runReviewJob");
+    const staging = source.indexOf(
+      "const staged = await stageReviewCompletionCandidate",
+      reviewStart,
+    );
+    const finalization = source.indexOf(
+      "const completion = await finalizeStagedReviewCompletionWithGateMode",
+      staging,
+    );
+    const gatePublication = source.indexOf(
+      'triggerQueueDrain("gate-state-sync")',
+      finalization,
+    );
+
+    expect(staging).toBeGreaterThan(reviewStart);
+    expect(finalization).toBeGreaterThan(staging);
+    expect(gatePublication).toBeGreaterThan(finalization);
+    expect(source.slice(finalization, gatePublication)).not.toContain(
+      "completeExpectedCheckRun",
+    );
   });
 
   test("operational review failures durably queue terminal check cleanup", () => {
     const source = readFileSync("src/worker/review.ts", "utf8");
     const catchStart = source.indexOf(
-      "} catch (err) {",
-      source.indexOf("await persistReviewCompletionWithGateMode"),
+      "  } catch (err) {",
+      source.indexOf(
+        'reviewLog.line("durable gate synchronization queued from stored review truth")',
+        source.indexOf("export async function runReviewJob"),
+      ),
     );
     const catchEnd = source.indexOf("} finally {", catchStart);
     const failureBody = source.slice(catchStart, catchEnd);
 
     expect(failureBody).toContain("err instanceof WorkerShutdownError");
-    expect(
-      failureBody.indexOf("err instanceof WorkerShutdownError"),
-    ).toBeLessThan(failureBody.indexOf("db.transaction"));
-    expect(
-      failureBody.slice(0, failureBody.indexOf("const message")),
-    ).not.toContain('kind: "check-run-cleanup"');
-    expect(
-      failureBody.slice(0, failureBody.indexOf("const message")),
-    ).toContain('.set({ status: "stale", finishedAt: new Date() })');
+    expect(failureBody.indexOf("if (completionStaged)")).toBeLessThan(
+      failureBody.indexOf("const failedRows"),
+    );
+    const stagedBranch = failureBody.slice(
+      failureBody.indexOf("if (completionStaged)"),
+      failureBody.indexOf("if (err instanceof WorkerShutdownError) {"),
+    );
+    expect(stagedBranch).not.toContain('kind: "check-run-cleanup"');
+    expect(stagedBranch).toContain("ReviewPublicationReconciliationError");
+    const shutdownBranch = failureBody.slice(
+      failureBody.indexOf("if (err instanceof WorkerShutdownError) {"),
+      failureBody.indexOf("const publicationIncomplete"),
+    );
+    expect(shutdownBranch).not.toContain('kind: "check-run-cleanup"');
+    expect(shutdownBranch).toContain('status: "stale"');
     expect(failureBody).toContain("db.transaction");
     expect(failureBody).toContain('kind: "check-run-cleanup"');
     expect(failureBody).toContain('intent: "fail"');
@@ -327,7 +530,7 @@ describe("private repository worker defense in depth", () => {
       checkCreation,
     );
     const persistence = source.indexOf(
-      "const completion = await persistReviewCompletionWithGateMode",
+      "const completion = await finalizeStagedReviewCompletionWithGateMode",
       cliCompletion,
     );
     expect(publicationBoundary).toBeGreaterThan(reviewStart);
@@ -356,8 +559,11 @@ describe("private repository worker defense in depth", () => {
   test("publication verification races preserve superseded review semantics", () => {
     const source = readFileSync("src/worker/review.ts", "utf8");
     const catchStart = source.indexOf(
-      "} catch (err) {",
-      source.indexOf("await persistReviewCompletionWithGateMode"),
+      "  } catch (err) {",
+      source.indexOf(
+        'reviewLog.line("durable gate synchronization queued from stored review truth")',
+        source.indexOf("export async function runReviewJob"),
+      ),
     );
     const failureUpdate = source.indexOf("const failedRows", catchStart);
     const supersessionRace = source.slice(catchStart, failureUpdate);

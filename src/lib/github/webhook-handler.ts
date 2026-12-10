@@ -4,50 +4,78 @@ import { after, NextResponse } from "next/server";
 import { and, eq, inArray } from "drizzle-orm";
 
 import { readBoundedWebhookBody, verifyWebhookSignature } from "@/lib/crypto/webhook";
+import {
+  enqueueCustomerNotification,
+  installationRemovedNotification,
+} from "@/lib/customer-notifications";
 import { getDb, getPool, schema, type Database } from "@/lib/db";
 import { requireEnv } from "@/lib/env";
 import { getInstallationToken } from "@/lib/github/app-auth";
 import { loadLiveApprovalActor } from "@/lib/github/approval-actor";
 import {
   ADVISORY_CHECK_NAME,
+  comparePullRequestSnapshotTimes,
   GATE_CHECK_NAME,
+  getPullRequestReviewComment,
   getPullRequestHeadSha,
   getPullRequestReviewContext,
 } from "@/lib/github/checks";
 import {
+  boundedThreadContext,
+  isAcceptableConversationRequest,
+  isClarificationRequest,
+  isGratitudeOnly,
+  isPostilBotLogin,
+} from "@/lib/github/conversation";
+import {
   type GithubAccount,
   type RepoSummary,
+  suspendInstallation,
   upsertInstallation,
   upsertRepository,
   upsertRepositories,
 } from "@/lib/github/installation-sync";
 import {
   enqueueGateStateSync,
+  findDismissibleFindingState,
   findKindBlockingState,
   getReviewApprovalState,
+  hasInFlightReviewForPr,
   hasNewerCompletedReviewForHead,
+  hasNewerReviewForPr,
   insertFindingApproval,
+  lockActiveReviewState,
   lockReviewApprovalState,
   loadLatestCompletedReviewForPr,
+  resolveApprovableFindingId,
+  resolveDismissibleFindingId,
   updateStoredEffectiveGate,
 } from "@/lib/finding-approvals";
+import {
+  findPublishedFindingForGithubReply,
+  insertGithubFindingFeedbackReply,
+} from "@/lib/finding-feedback";
 import { lockOrganizationGateMode } from "@/lib/gate-mode";
+import { reviewDetailsUrl } from "@/lib/oauth";
 import {
   isPostilReviewCommand,
   mentionsPostil,
   parsePostilApproveCommand,
+  parsePostilDismissCommand,
 } from "@/lib/mentions";
 import { canProcessRepositoryInference } from "@/lib/private-repository-entitlement";
 import { applyPublicationThreadObservations } from "@/lib/publication-receipt";
+import { admitReviewFeedbackEvent } from "@/lib/review-feedback";
 import {
   enqueueOperatorAlert,
   installationRemovedAlertPayload,
 } from "@/lib/operator-alerts";
 import {
   acceptWebhookDelivery,
+  BoundedJobRetryError,
   cancelPullRequestPublication,
   enqueueGithubReactionJobOnce,
-  enqueueRespondJobOnce,
+  enqueueRespondJobWithinHourlyCap,
   enqueueReviewJobOnce,
   type RespondJobPayload,
   type ReviewJobPayload,
@@ -96,6 +124,7 @@ interface PullRequestEventPayload {
     draft?: boolean;
     head?: { sha?: string };
     base?: { sha?: string };
+    updated_at?: unknown;
     user?: GithubUser;
   };
 }
@@ -105,7 +134,31 @@ const REVIEWABLE_PR_ACTIONS = new Set([
   "synchronize",
   "reopened",
   "ready_for_review",
+  "edited",
 ]);
+
+const PULL_REQUEST_AMBIGUITY_MAX_EVALUATIONS = 3;
+
+function ignoreOrRetryContradictoryPullRequestSnapshot(
+  repoFullName: string,
+  prNumber: number,
+  action: string,
+  eventUpdatedAt: unknown,
+  liveUpdatedAt: unknown,
+  evaluation: number,
+): void {
+  const order = comparePullRequestSnapshotTimes(eventUpdatedAt, liveUpdatedAt);
+  if (order === "event_newer") {
+    throw new Error(
+      `GitHub pull request ${repoFullName}#${prNumber} has not converged for ${action}`,
+    );
+  }
+  if (order === "equal" && evaluation < PULL_REQUEST_AMBIGUITY_MAX_EVALUATIONS) {
+    throw new BoundedJobRetryError(
+      `GitHub pull request ${repoFullName}#${prNumber} has not converged for ${action}`,
+    );
+  }
+}
 
 /**
  * The subset of a check_run/check_suite `pull_requests[]` entry we need to
@@ -163,14 +216,16 @@ interface CommentEventPayload {
     id?: number;
     html_url?: string;
     body?: string;
+    created_at?: string;
     user?: GithubUser;
     author_association?: string;
     // Present on pull_request_review_comment: the thread's anchor.
     path?: string;
     line?: number;
+    in_reply_to_id?: number;
   };
   issue?: { number: number; body?: string; pull_request?: unknown };
-  pull_request?: { number: number };
+  pull_request?: { number: number; user?: GithubUser };
 }
 
 interface IssuesEventPayload {
@@ -179,6 +234,15 @@ interface IssuesEventPayload {
   repository?: RepoSummary;
   sender?: GithubUser;
   issue?: { number: number; body?: string; author_association?: string };
+}
+
+interface ReviewThreadEventPayload {
+  action?: string;
+  installation?: { id: number };
+  repository?: RepoSummary;
+  sender?: GithubUser;
+  pull_request?: { number: number };
+  thread?: { comments?: Array<{ id?: number }> };
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
@@ -251,12 +315,13 @@ export async function POST(request: Request): Promise<NextResponse> {
 export async function dispatchWebhookDelivery(
   event: string,
   payload: unknown,
-  options: { deliveryId: string; triggerFollowupDrain?: boolean },
+  options: { deliveryId: string; triggerFollowupDrain?: boolean; attempt?: number },
 ): Promise<void> {
   const triggerFollowupDrain = options.triggerFollowupDrain ?? true;
+  const attempt = options.attempt ?? 1;
   switch (event) {
     case "installation":
-      await handleInstallation(payload as InstallationEventPayload);
+      await handleInstallation(payload as InstallationEventPayload, options.deliveryId);
       break;
     case "installation_repositories":
       await handleInstallationRepositories(payload as InstallationEventPayload);
@@ -266,6 +331,7 @@ export async function dispatchWebhookDelivery(
         payload as PullRequestEventPayload,
         options.deliveryId,
         triggerFollowupDrain,
+        attempt,
       );
       break;
     case "check_run":
@@ -296,6 +362,19 @@ export async function dispatchWebhookDelivery(
         triggerFollowupDrain,
       );
       break;
+    case "pull_request_review_thread": {
+      const thread = payload as ReviewThreadEventPayload;
+      if (!["resolved", "unresolved"].includes(thread.action ?? "") || !thread.installation ||
+          !thread.repository || !thread.pull_request || !thread.sender || isBot(thread.sender)) break;
+      const rootCommentId = thread.thread?.comments?.[0]?.id;
+      if (!Number.isSafeInteger(rootCommentId) || !rootCommentId || rootCommentId <= 0) break;
+      const admitted = await admitReviewFeedbackEvent({
+        installationId: thread.installation.id, githubRepoId: thread.repository.id,
+        prNumber: thread.pull_request.number, actor: thread.sender, rootCommentId,
+      });
+      if (admitted && triggerFollowupDrain) triggerQueueDrain("review-thread-feedback");
+      break;
+    }
     case "issues":
       await handleIssues(
         payload as IssuesEventPayload,
@@ -308,7 +387,10 @@ export async function dispatchWebhookDelivery(
   }
 }
 
-async function handleInstallation(payload: InstallationEventPayload): Promise<void> {
+async function handleInstallation(
+  payload: InstallationEventPayload,
+  sourceEventId: string,
+): Promise<void> {
   const db = getDb();
   const installation = payload.installation;
   const account = installation?.account;
@@ -366,6 +448,15 @@ async function handleInstallation(payload: InstallationEventPayload): Promise<vo
               githubInstallationId: installation.id,
             }),
           );
+          await enqueueCustomerNotification(
+            tx,
+            installationRemovedNotification({
+              orgId: existing.orgId,
+              orgSlug: existing.orgSlug,
+              githubInstallationId: installation.id,
+              sourceEventId,
+            }),
+          );
         }
         await tx
           .delete(schema.installations)
@@ -373,16 +464,14 @@ async function handleInstallation(payload: InstallationEventPayload): Promise<vo
       });
       break;
     case "suspend":
-      await db
-        .update(schema.installations)
-        .set({ suspended: true })
-        .where(eq(schema.installations.githubInstallationId, installation.id));
+      await suspendInstallation(installation.id, sourceEventId);
       break;
     case "unsuspend":
       await upsertInstallation(
         { id: installation.id, suspended: false },
         account,
         payload.sender?.id,
+        sourceEventId,
       );
       break;
     default:
@@ -488,12 +577,22 @@ async function completeRunningReviewsForRemovedRepos(
   const stuck = await db
     .select({
       id: schema.reviews.id,
+      publicId: schema.reviews.publicId,
       advisoryCheckRunId: schema.reviews.advisoryCheckRunId,
       gateCheckRunId: schema.reviews.gateCheckRunId,
       repoFullName: schema.repositories.fullName,
+      orgSlug: schema.organizations.slug,
     })
     .from(schema.reviews)
     .innerJoin(schema.repositories, eq(schema.repositories.id, schema.reviews.repositoryId))
+    .innerJoin(
+      schema.installations,
+      eq(schema.installations.id, schema.repositories.installationId),
+    )
+    .leftJoin(
+      schema.organizations,
+      eq(schema.organizations.id, schema.installations.orgId),
+    )
     .where(
       and(
         eq(schema.reviews.status, "running"),
@@ -523,6 +622,9 @@ async function completeRunningReviewsForRemovedRepos(
       review.advisoryCheckRunId,
       review.gateCheckRunId,
       message,
+      undefined,
+      false,
+      reviewDetailsUrl(review.publicId, review.orgSlug),
     ).catch((err) =>
       console.error(
         `installation_repositories removed: could not complete check-runs for review ${review.id}: ${redactSecrets(err)}`,
@@ -535,6 +637,7 @@ async function handlePullRequest(
   payload: PullRequestEventPayload,
   sourceDeliveryId: string,
   triggerFollowupDrain: boolean,
+  evaluation: number,
 ): Promise<void> {
   const action = payload.action ?? "";
   if (!REVIEWABLE_PR_ACTIONS.has(action) && action !== "closed") return;
@@ -547,11 +650,39 @@ async function handlePullRequest(
   const headSha = pr.head?.sha;
   const baseSha = pr.base?.sha;
   if (action === "closed") {
-    if (live.open && !live.merged) return;
+    if (live.open && !live.merged) {
+      ignoreOrRetryContradictoryPullRequestSnapshot(
+        repo.full_name,
+        pr.number,
+        action,
+        pr.updated_at,
+        live.updatedAt,
+        evaluation,
+      );
+      return;
+    }
   } else if (!live.open || live.merged || live.draft) {
+    ignoreOrRetryContradictoryPullRequestSnapshot(
+      repo.full_name,
+      pr.number,
+      action,
+      pr.updated_at,
+      live.updatedAt,
+      evaluation,
+    );
     return;
   }
-  if (!headSha || !baseSha || headSha !== live.headSha || baseSha !== live.baseSha) return;
+  if (!headSha || !baseSha || headSha !== live.headSha || baseSha !== live.baseSha) {
+    ignoreOrRetryContradictoryPullRequestSnapshot(
+      repo.full_name,
+      pr.number,
+      action,
+      pr.updated_at,
+      live.updatedAt,
+      evaluation,
+    );
+    return;
+  }
 
   const db = getDb();
   const installation = (
@@ -559,9 +690,14 @@ async function handlePullRequest(
       .select({
         id: schema.installations.id,
         orgId: schema.installations.orgId,
+        orgSlug: schema.organizations.slug,
         suspended: schema.installations.suspended,
       })
       .from(schema.installations)
+      .leftJoin(
+        schema.organizations,
+        eq(schema.organizations.id, schema.installations.orgId),
+      )
       .where(eq(schema.installations.githubInstallationId, installationId))
       .limit(1)
   )[0];
@@ -586,6 +722,7 @@ async function handlePullRequest(
       token,
       githubInstallationId: installationId,
       message: `pull request #${pr.number} closed`,
+      orgSlug: installation.orgSlug,
     });
     return;
   }
@@ -606,6 +743,7 @@ async function handlePullRequest(
     repoFullName: repo.full_name,
     githubInstallationId: installationId,
     onlyDifferentHead: true,
+    orgSlug: installation.orgSlug,
   });
 
   await enqueueReviewJob({
@@ -621,6 +759,7 @@ async function handlePullRequest(
     headSha,
     baseSha,
     sourceDeliveryId,
+    ...(["edited", "reopened"].includes(action) ? { forceFullReview: true } : {}),
     trigger: {
       source: "automatic_pull_request",
       webhookDeliveryId: sourceDeliveryId,
@@ -746,6 +885,7 @@ async function handleCheckRerequest(
     headSha,
     baseSha,
     sourceDeliveryId,
+    forceFullReview: true,
     trigger: {
       source: "github_check_rerun",
       webhookDeliveryId: sourceDeliveryId,
@@ -873,42 +1013,104 @@ function respondHourlyCap(): number {
   return readPositiveIntEnv("POSTIL_RESPOND_HOURLY_CAP", 30);
 }
 
-/**
- * True when this installation has already enqueued at least `cap` respond jobs
- * in the last hour. Cheap count against the existing jobs table keyed on the
- * payload's installationId; no new table or state.
- */
-async function respondRateLimited(installationId: number, cap: number): Promise<boolean> {
-  const res = await getPool().query<{ count: string }>(
-    `SELECT count(*)::text AS count
-       FROM jobs
-      WHERE kind = 'respond'
-        AND created_at >= now() - interval '1 hour'
-        AND (payload->>'installationId')::bigint = $1`,
-    [installationId],
-  );
-  return Number(res.rows[0]?.count ?? 0) >= cap;
-}
-
 // Respond jobs inherit delivery-id dedupe from the durable webhook inbox. A
 // completed issue_comment/issues delivery is acknowledged without dispatch.
 async function enqueueRespond(
   payload: RespondJobPayload,
   triggerFollowupDrain: boolean,
-): Promise<void> {
+): Promise<"admitted" | "duplicate" | "rate_limited"> {
   const cap = respondHourlyCap();
-  if (await respondRateLimited(payload.installationId, cap)) {
+  const admitted = await enqueueRespondJobWithinHourlyCap(getPool(), payload, cap);
+  if (admitted.rateLimited) {
     console.warn(
       `respond job skipped: installation ${payload.installationId} exceeded ${cap} respond jobs/hour`,
     );
-    return;
+    return "rate_limited";
   }
-  const id = await enqueueRespondJobOnce(getPool(), payload);
-  if (id === null) {
+  if (admitted.id === null) {
     console.log(`respond job skipped: delivery ${payload.sourceDeliveryId} already enqueued`);
-    return;
+    return "duplicate";
   }
   if (triggerFollowupDrain) triggerQueueDrain("respond");
+  return "admitted";
+}
+
+async function enqueueConversationReaction(
+  payload: CommentEventPayload,
+  sourceDeliveryId: string,
+  authority: { sourceInstallationId: number; sourceOrgId: number; githubRepoId: number },
+  commentKind: "issue_comment" | "pull_request_review_comment",
+  content: "+1" | "eyes",
+): Promise<void> {
+  const installationId = payload.installation?.id;
+  const repo = payload.repository;
+  const commentId = payload.comment?.id;
+  if (
+    !installationId ||
+    !repo ||
+    !Number.isSafeInteger(commentId) ||
+    commentId === undefined ||
+    commentId <= 0
+  ) return;
+  await enqueueGithubReactionJobOnce(getPool(), {
+    installationId,
+    ...authority,
+    repoFullName: repo.full_name,
+    commentId,
+    commentKind,
+    content,
+    sourceDeliveryId,
+  });
+}
+
+/** Record a non-command, non-conversation reply without authorizing a decision. */
+async function recordFindingFeedbackReply(
+  findingPublicationId: number,
+  payload: CommentEventPayload,
+  body: string,
+  sourceDeliveryId: string,
+): Promise<void> {
+  const comment = payload.comment;
+  const actor = comment?.user;
+  const author = payload.pull_request?.user;
+  const githubCommentId = comment?.id;
+  const observedAt = typeof comment?.created_at === "string"
+    ? new Date(comment.created_at)
+    : null;
+  if (
+    !Number.isSafeInteger(githubCommentId) ||
+    githubCommentId === undefined ||
+    githubCommentId <= 0 ||
+    !Number.isSafeInteger(actor?.id) ||
+    actor?.id === undefined ||
+    actor.id <= 0 ||
+    typeof actor.login !== "string" ||
+    actor.login.trim().length === 0 ||
+    actor.login.length > 100 ||
+    !Number.isSafeInteger(author?.id) ||
+    author?.id === undefined ||
+    author.id <= 0 ||
+    typeof author.login !== "string" ||
+    author.login.trim().length === 0 ||
+    author.login.length > 100 ||
+    observedAt === null ||
+    Number.isNaN(observedAt.getTime()) ||
+    body.trim().length === 0 ||
+    body.length > 65_535 ||
+    sourceDeliveryId.trim().length === 0 ||
+    sourceDeliveryId.length > 200
+  ) return;
+  await insertGithubFindingFeedbackReply(getDb(), {
+    findingPublicationId,
+    githubCommentId,
+    body,
+    actorGithubId: actor.id,
+    actorLogin: actor.login,
+    prAuthorGithubId: author.id,
+    prAuthorLogin: author.login,
+    observedAt,
+    sourceDeliveryId,
+  });
 }
 
 async function handleIssueComment(
@@ -919,18 +1121,35 @@ async function handleIssueComment(
   if (payload.action !== "created") return;
   const body = payload.comment?.body;
   if (
-    await handleApproveCommand(
+    await handleFindingDecisionCommand(
       payload,
       sourceDeliveryId,
       "issue_comment",
       triggerFollowupDrain,
     )
   ) return;
-  if (!mentionsPostil(body) || isBot(payload.comment?.user) || isBot(payload.sender)) return;
+  if (
+    typeof body !== "string" ||
+    !isAcceptableConversationRequest(body) ||
+    !mentionsPostil(body) ||
+    isBot(payload.comment?.user) ||
+    isBot(payload.sender)
+  ) return;
   if (!mayTriggerRespond(payload.comment?.author_association)) return;
   if (!payload.issue || !payload.repository) return;
   const authority = await enabledRepoForMention(payload.installation?.id, payload.repository);
   if (!authority) return;
+  if (isGratitudeOnly(body)) {
+    await enqueueConversationReaction(
+      payload,
+      sourceDeliveryId,
+      authority,
+      "issue_comment",
+      "+1",
+    );
+    if (triggerFollowupDrain) triggerQueueDrain("conversation-gratitude");
+    return;
+  }
   if (isPostilReviewCommand(body)) {
     if (payload.issue.pull_request != null) {
       await enqueueMentionReview(
@@ -950,7 +1169,7 @@ async function handleIssueComment(
     }
     return;
   }
-  await enqueueRespond({
+  const admission = await enqueueRespond({
     installationId: payload.installation!.id,
     ...authority,
     repoFullName: payload.repository.full_name,
@@ -970,10 +1189,19 @@ async function handleIssueComment(
           ).headSha,
         }
       : {}),
-    comment: body!,
+    comment: body,
     sourceDeliveryId,
     trigger: respondTrigger(payload, sourceDeliveryId, "issue_comment"),
-  }, triggerFollowupDrain);
+  }, false);
+  if (admission === "rate_limited") return;
+  await enqueueConversationReaction(
+    payload,
+    sourceDeliveryId,
+    authority,
+    "issue_comment",
+    "eyes",
+  );
+  if (triggerFollowupDrain) triggerQueueDrain("conversation-request-admitted");
 }
 
 async function handleReviewComment(
@@ -987,22 +1215,56 @@ async function handleReviewComment(
     ]);
     return;
   }
+  if (["created", "edited"].includes(payload.action ?? "") && payload.comment?.body &&
+      !isBot(payload.comment.user) && !isBot(payload.sender) &&
+      !isGratitudeOnly(payload.comment.body) && !isPostilReviewCommand(payload.comment.body) &&
+      !parsePostilApproveCommand(payload.comment.body) && !parsePostilDismissCommand(payload.comment.body) &&
+      payload.comment.user && payload.installation && payload.repository && payload.pull_request &&
+      Number.isSafeInteger(payload.comment.in_reply_to_id) && payload.comment.in_reply_to_id! > 0) {
+    const admitted = await admitReviewFeedbackEvent({
+      installationId: payload.installation.id, githubRepoId: payload.repository.id,
+      prNumber: payload.pull_request.number, actor: payload.comment.user,
+      rootCommentId: payload.comment.in_reply_to_id!,
+    });
+    if (admitted && triggerFollowupDrain) triggerQueueDrain("review-comment-feedback");
+  }
   if (payload.action !== "created") return;
   const body = payload.comment?.body;
   if (
-    await handleApproveCommand(
+    await handleFindingDecisionCommand(
       payload,
       sourceDeliveryId,
       "pull_request_review_comment",
       triggerFollowupDrain,
     )
   ) return;
-  if (!mentionsPostil(body) || isBot(payload.comment?.user) || isBot(payload.sender)) return;
-  if (!mayTriggerRespond(payload.comment?.author_association)) return;
+  if (typeof body !== "string") return;
+  const explicitMention = mentionsPostil(body);
+  if (explicitMention && !isAcceptableConversationRequest(body)) return;
+  const inReplyToId = payload.comment?.in_reply_to_id;
+  if (
+    (!explicitMention &&
+      (!Number.isSafeInteger(inReplyToId) || inReplyToId === undefined || inReplyToId <= 0)) ||
+    isBot(payload.comment?.user) ||
+    isBot(payload.sender)
+  ) return;
   if (!payload.pull_request || !payload.repository) return;
-  const authority = await enabledRepoForMention(payload.installation?.id, payload.repository);
+  const mayRespond = mayTriggerRespond(payload.comment?.author_association);
+  const authority = await enabledRepoForMention(
+    payload.installation?.id,
+    payload.repository,
+    false,
+  );
   if (!authority) return;
-  if (isPostilReviewCommand(body)) {
+  if (explicitMention && !mayRespond) return;
+  const inferenceAllowed = async (): Promise<boolean> => (
+    await canProcessRepositoryInference(getDb(), {
+      orgId: authority.sourceOrgId,
+      repositoryPrivate: payload.repository!.private,
+    })
+  ).allowed;
+  if (explicitMention && !(await inferenceAllowed())) return;
+  if (explicitMention && isPostilReviewCommand(body)) {
     await enqueueMentionReview(
       payload,
       payload.pull_request.number,
@@ -1012,13 +1274,83 @@ async function handleReviewComment(
     );
     return;
   }
+  const token = await getInstallationToken(payload.installation!.id);
+  let threadContext: string | undefined;
+  if (!explicitMention) {
+    const root = await getPullRequestReviewComment(
+      token,
+      payload.repository.full_name,
+      inReplyToId!,
+    );
+    if (!isPostilBotLogin(root.userLogin)) return;
+    if (isGratitudeOnly(body!)) {
+      if (!mayRespond) return;
+      if (!(await inferenceAllowed())) return;
+      await enqueueConversationReaction(
+        payload,
+        sourceDeliveryId,
+        authority,
+        "pull_request_review_comment",
+        "+1",
+      );
+      if (triggerFollowupDrain) triggerQueueDrain("conversation-gratitude");
+      return;
+    }
+    if (isClarificationRequest(body!)) {
+      if (!mayRespond) return;
+      if (!(await inferenceAllowed())) return;
+      threadContext = boundedThreadContext(root.body);
+    } else {
+      const actorGithubId = payload.comment?.user?.id;
+      const prAuthorGithubId = payload.pull_request.user?.id;
+      const actorIsPrAuthor = Number.isSafeInteger(actorGithubId) &&
+        actorGithubId !== undefined &&
+        actorGithubId > 0 &&
+        actorGithubId === prAuthorGithubId;
+      if (!mayRespond && !actorIsPrAuthor) return;
+      const findingPublicationId = await findPublishedFindingForGithubReply(getDb(), {
+        githubInstallationId: payload.installation!.id,
+        githubRepoId: payload.repository.id,
+        prNumber: payload.pull_request.number,
+        githubCommentId: root.inReplyToId ?? root.id,
+      });
+      if (findingPublicationId === null) return;
+      await recordFindingFeedbackReply(
+        findingPublicationId,
+        payload,
+        body,
+        sourceDeliveryId,
+      );
+      return;
+    }
+  } else if (isGratitudeOnly(body!)) {
+    if (!mayRespond) return;
+    if (!(await inferenceAllowed())) return;
+    await enqueueConversationReaction(
+      payload,
+      sourceDeliveryId,
+      authority,
+      "pull_request_review_comment",
+      "+1",
+    );
+    if (triggerFollowupDrain) triggerQueueDrain("conversation-gratitude");
+    return;
+  }
+  if (!mayRespond) return;
+  if (!isAcceptableConversationRequest(body)) return;
   // Review comments anchor to a file/line; without it the bot answers blind
   // to which code the question is about.
   const anchor =
     payload.comment?.path != null
       ? `${payload.comment.path}${payload.comment.line != null ? `:${payload.comment.line}` : ""}`
       : undefined;
-  await enqueueRespond({
+  const sourceCommentId = payload.comment?.id;
+  if (
+    !Number.isSafeInteger(sourceCommentId) ||
+    sourceCommentId === undefined ||
+    sourceCommentId <= 0
+  ) return;
+  const admission = await enqueueRespond({
     installationId: payload.installation!.id,
     ...authority,
     repoFullName: payload.repository.full_name,
@@ -1027,16 +1359,27 @@ async function handleReviewComment(
     isPr: true,
     sourceHeadSha: (
       await getPullRequestReviewContext(
-        await getInstallationToken(payload.installation!.id),
+        token,
         payload.repository.full_name,
         payload.pull_request.number,
       )
     ).headSha,
     comment: body!,
     commentAnchor: anchor,
+    ...(threadContext ? { threadContext } : {}),
+    replyToReviewCommentId: inReplyToId ?? sourceCommentId,
     sourceDeliveryId,
     trigger: respondTrigger(payload, sourceDeliveryId, "pull_request_review_comment"),
-  }, triggerFollowupDrain);
+  }, false);
+  if (admission === "rate_limited") return;
+  await enqueueConversationReaction(
+    payload,
+    sourceDeliveryId,
+    authority,
+    "pull_request_review_comment",
+    "eyes",
+  );
+  if (triggerFollowupDrain) triggerQueueDrain("conversation-request-admitted");
 }
 
 function respondTrigger(
@@ -1099,6 +1442,7 @@ async function enqueueMentionReview(
     headSha: context.headSha,
     baseSha: context.baseSha,
     sourceDeliveryId,
+    forceFullReview: true,
     trigger: {
       source: "requested_review",
       webhookDeliveryId: sourceDeliveryId,
@@ -1130,14 +1474,18 @@ async function enqueueMentionReview(
   }
 }
 
-async function handleApproveCommand(
+async function handleFindingDecisionCommand(
   payload: CommentEventPayload,
   sourceDeliveryId: string,
   commentKind: "issue_comment" | "pull_request_review_comment",
   triggerFollowupDrain: boolean,
 ): Promise<boolean> {
-  const command = parsePostilApproveCommand(payload.comment?.body);
+  const approvalCommand = parsePostilApproveCommand(payload.comment?.body);
+  const dismissalCommand = parsePostilDismissCommand(payload.comment?.body);
+  const command = dismissalCommand ?? approvalCommand;
   if (!command) return false;
+  const verb = dismissalCommand ? "dismiss" : "approve";
+  const decisionLabel = verb === "dismiss" ? "Dismissal" : "Approval";
 
   const repo = payload.repository;
   const installationId = payload.installation?.id;
@@ -1157,7 +1505,7 @@ async function handleApproveCommand(
   ) {
     await queueWebhookComment(
       payload,
-      "Approval rejected: the GitHub event lacks a complete pull request or comment identity.",
+      `${decisionLabel} rejected: the GitHub event lacks a complete pull request or comment identity.`,
       sourceDeliveryId,
       triggerFollowupDrain,
     );
@@ -1174,6 +1522,7 @@ async function handleApproveCommand(
     await queueWebhookComment(payload, command.error, sourceDeliveryId, triggerFollowupDrain);
     return true;
   }
+  const dismissal = dismissalCommand?.ok ? dismissalCommand : null;
 
   const token = await getInstallationToken(installationId);
   const db = getDb();
@@ -1188,11 +1537,49 @@ async function handleApproveCommand(
     return true;
   }
 
+  if (await hasInFlightReviewForPr(db, review)) {
+    await queueWebhookComment(
+      payload,
+      `${decisionLabel} rejected: a review is in progress; re-issue after it completes.`,
+      sourceDeliveryId,
+      triggerFollowupDrain,
+    );
+    return true;
+  }
+
+  let requestedFindingId = command.ok ? command.findingId : null;
+  if (verb === "dismiss" && command.ok && !requestedFindingId) {
+    const replyTo = payload.comment?.in_reply_to_id;
+    if (commentKind !== "pull_request_review_comment" || !Number.isSafeInteger(replyTo) || !replyTo || replyTo <= 0) {
+      await queueWebhookComment(
+        payload,
+        "Dismissal rejected: include a finding id, or reply directly to the finding comment.",
+        sourceDeliveryId,
+        triggerFollowupDrain,
+      );
+      return true;
+    }
+    const publication = (await db.select({ findingId: schema.findingPublications.findingId })
+      .from(schema.findingPublications)
+      .where(and(eq(schema.findingPublications.reviewId, review.id), eq(schema.findingPublications.githubCommentId, String(replyTo))))
+      .limit(1))[0];
+    if (!publication) {
+      await queueWebhookComment(
+        payload,
+        "Dismissal rejected: the replied-to comment is not a finding from this review.",
+        sourceDeliveryId,
+        triggerFollowupDrain,
+      );
+      return true;
+    }
+    requestedFindingId = publication.findingId;
+  }
+
   const currentHeadSha = await getPullRequestHeadSha(token, repo.full_name, prNumber);
   if (currentHeadSha !== review.headSha) {
     await queueWebhookComment(
       payload,
-      `Approval rejected: the pull request head is ${currentHeadSha.slice(0, 12)}, but the latest completed review is for ${review.headSha.slice(0, 12)}.`,
+      `${decisionLabel} rejected: the pull request head is ${currentHeadSha.slice(0, 12)}, but the latest completed review is for ${review.headSha.slice(0, 12)}.`,
       sourceDeliveryId,
       triggerFollowupDrain,
     );
@@ -1202,7 +1589,7 @@ async function handleApproveCommand(
   if (await hasNewerCompletedReviewForHead(db, review)) {
     await queueWebhookComment(
       payload,
-      "Approval rejected: a newer completed review exists for this commit.",
+      `${decisionLabel} rejected: a newer completed review exists for this commit.`,
       sourceDeliveryId,
       triggerFollowupDrain,
     );
@@ -1218,7 +1605,7 @@ async function handleApproveCommand(
   if (!actor) {
     await queueWebhookComment(
       payload,
-      "Approval rejected: GitHub could not verify this account as an active organization member.",
+      `${decisionLabel} rejected: GitHub could not verify this account as an active organization member.`,
       sourceDeliveryId,
       triggerFollowupDrain,
     );
@@ -1227,27 +1614,49 @@ async function handleApproveCommand(
   if (actor.role !== "admin") {
     await queueWebhookComment(
       payload,
-      "Approval rejected: approving this finding requires an organization admin.",
+      `${decisionLabel} rejected: this decision requires an organization admin.`,
       sourceDeliveryId,
       triggerFollowupDrain,
     );
     return true;
   }
-
+  let authorGithubId = review.authorGithubId ?? null;
   let effectiveFailing: boolean | null = null;
   try {
+    if (verb === "dismiss" && authorGithubId === null) {
+      authorGithubId = (
+        await getPullRequestReviewContext(token, repo.full_name, prNumber)
+      ).authorGithubId ?? null;
+    }
     const state = await getReviewApprovalState(db, review);
-    const finding = findKindBlockingState(state, command.findingId);
-    if (!finding || !finding.blocking || finding.activeApproval || finding.latestApproval?.revokedAt) {
+    const resolution = verb === "dismiss"
+      ? resolveDismissibleFindingId(state, requestedFindingId!)
+      : resolveApprovableFindingId(state, requestedFindingId!);
+    if (!resolution.ok && resolution.reason === "ambiguous") {
       await queueWebhookComment(
         payload,
-        "Approval rejected: that finding is absent, already approved, revoked, or no longer kind-blocking.",
+        `${verb === "dismiss" ? "Dismissal" : "Approval"} rejected: finding id prefix ${requestedFindingId} matches ${resolution.matches.length} blocking findings. Use a longer prefix or the full id.`,
         sourceDeliveryId,
         triggerFollowupDrain,
       );
       return true;
     }
-    if (finding.severityBlocking) {
+    const findingId = resolution.ok ? resolution.findingId : requestedFindingId!;
+    const finding = verb === "dismiss"
+      ? findDismissibleFindingState(state, findingId)
+      : findKindBlockingState(state, findingId);
+    if (!finding || (verb === "dismiss" ? finding.activeDismissal || finding.activeApproval : !finding.blocking || finding.activeApproval || finding.activeDismissal || finding.latestApproval?.revokedAt)) {
+      await queueWebhookComment(
+        payload,
+        verb === "dismiss"
+          ? "Dismissal rejected: that finding is absent, operational, already dismissed, or has an active approval."
+          : "Approval rejected: that finding is absent, already approved, revoked, or no longer kind-blocking.",
+        sourceDeliveryId,
+        triggerFollowupDrain,
+      );
+      return true;
+    }
+    if (verb === "approve" && finding.severityBlocking) {
       await queueWebhookComment(
         payload,
         "Approval rejected: this finding is also severity-blocking, and approvals only clear kind-based blocks.",
@@ -1258,23 +1667,39 @@ async function handleApproveCommand(
     }
 
     await db.transaction(async (tx) => {
+      await lockActiveReviewState(tx, review);
       await lockReviewApprovalState(tx, review.id);
+      if (await hasNewerReviewForPr(tx, review)) {
+        throw new Error("a newer review exists");
+      }
+      if (await hasInFlightReviewForPr(tx, review)) {
+        throw new Error("a review is in progress");
+      }
       const lockedState = await getReviewApprovalState(tx, review);
-      const lockedFinding = findKindBlockingState(lockedState, command.findingId);
+      const lockedFinding = verb === "dismiss"
+        ? findDismissibleFindingState(lockedState, findingId)
+        : findKindBlockingState(lockedState, findingId);
       if (
         !lockedFinding ||
-        !lockedFinding.blocking ||
-        lockedFinding.activeApproval ||
-        lockedFinding.latestApproval?.revokedAt ||
-        lockedFinding.severityBlocking
+        (verb === "dismiss"
+          ? Boolean(lockedFinding.activeDismissal || lockedFinding.activeApproval)
+          : !lockedFinding.blocking || lockedFinding.activeApproval || lockedFinding.activeDismissal || lockedFinding.latestApproval?.revokedAt || lockedFinding.severityBlocking)
       ) {
         throw new Error("the finding changed while the approval was being recorded");
       }
       await insertFindingApproval(tx, {
         reviewId: review.id,
-        findingId: command.findingId,
+        findingId,
         actor,
         rationale: command.rationale,
+        verb,
+        ...(verb === "dismiss" ? {
+          reasonTag: dismissal!.reasonTag,
+          authorSelfDismissal: authorGithubId === Number(actor.githubId),
+          finding: lockedFinding.finding,
+          findingGeneratorModel: review.envelope!.modelUsed,
+          findingScorerModel: review.envelope!.scorerModel,
+        } : {}),
         source: "github",
         sourceCommentId: null,
         sourceUrl: payload.comment?.html_url ?? null,
@@ -1307,23 +1732,45 @@ async function handleApproveCommand(
         isPr: true,
         sourceHeadSha: review.headSha,
         sourceDeliveryId,
-        body: `Approval recorded by @${actor.login} for finding ${command.findingId} on commit ${review.headSha}. The gate update is queued${effectiveFailing ? "; other blockers remain" : ""}.`,
+        body: verb === "dismiss"
+          ? `Dismissal recorded by @${actor.login} for finding ${findingId} on commit ${review.headSha}: ${dismissal!.reasonTag}. ${authorGithubId === Number(actor.githubId) ? "The pull request author dismissed this finding. " : ""}The gate update is queued${effectiveFailing ? "; other blockers remain" : ""}. You may now resolve this thread.`
+          : `Approval recorded by @${actor.login} for finding ${findingId} on commit ${review.headSha}. The gate update is queued${effectiveFailing ? "; other blockers remain" : ""}.`,
       });
     });
   } catch (err) {
-    if (isUniqueConstraintError(err)) {
+    if (err instanceof Error && err.message === "a review is in progress") {
       await queueWebhookComment(
         payload,
-        "Approval rejected: this finding already has an active approval.",
+        `${decisionLabel} rejected: a review is in progress; re-issue after it completes.`,
         sourceDeliveryId,
         triggerFollowupDrain,
       );
       return true;
     }
-    console.error(`approval command failed: ${redactSecrets(err)}`);
+    if (err instanceof Error && err.message === "a newer review exists") {
+      await queueWebhookComment(
+        payload,
+        `${decisionLabel} rejected: a newer review exists for this pull request.`,
+        sourceDeliveryId,
+        triggerFollowupDrain,
+      );
+      return true;
+    }
+    if (isUniqueConstraintError(err)) {
+      await queueWebhookComment(
+        payload,
+        verb === "dismiss"
+          ? "Dismissal rejected: this finding already has an active dismissal."
+          : "Approval rejected: this finding already has an active approval.",
+        sourceDeliveryId,
+        triggerFollowupDrain,
+      );
+      return true;
+    }
+    console.error(`${verb} command failed: ${redactSecrets(err)}`);
     await queueWebhookComment(
       payload,
-      "Approval could not be recorded. Try again or open the Postil run for details.",
+      `${verb === "dismiss" ? "Dismissal" : "Approval"} could not be recorded. Try again or open the Postil run for details.`,
       sourceDeliveryId,
       triggerFollowupDrain,
     );

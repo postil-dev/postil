@@ -2,14 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
-import { productionMonitorEmailContent } from "@/../scripts/send-production-monitor-alert";
 import { billingContactVerificationEmailContent } from "@/lib/billing-contact-verification";
+import { customerNotificationSummaryEmailContent } from "@/lib/customer-notification-email";
 import { operatorAlertEmailContent } from "@/lib/operator-alert-email";
 import type { OperatorAlertJobPayload } from "@/lib/operator-alerts";
-import {
-  privateMonitoringIncidentEmailContent,
-  privateMonitoringPassFailureEmailContent,
-} from "@/lib/private-monitoring";
 import {
   assertApplicationEmailBody,
   renderTransactionalEmail,
@@ -86,6 +82,19 @@ describe("outbound email inventory", () => {
         "Acme",
         "https://postil.dev/verify/billing-contact?org=7&token=not-a-secret%3Apreview-layout-only%3Athis-value-has-no-authority",
       ),
+      customerNotificationSummaryEmailContent({
+        orgName: "Acme",
+        orgSlug: "acme",
+        emailCategory: "billing_summary",
+        events: [{
+          id: 1,
+          idempotencyKey: "subscription-restored:sub_preview:event_preview",
+          severity: "info",
+          title: "Your subscription is active",
+          body: "Private-repository reviews are available under your subscription.",
+        }],
+        publicOrigin: "https://postil.dev",
+      }).content,
       ...operatorPayloads.map(
         (payload) =>
           operatorAlertEmailContent(
@@ -95,47 +104,9 @@ describe("outbound email inventory", () => {
               : null,
           ).content,
       ),
-      productionMonitorEmailContent(
-        "failure",
-        "c5bb3ebbff986e2c93184daa38551ec26d4b06ee",
-        "https://github.com/postil-dev/postil/actions/runs/29654572437",
-      ),
-      productionMonitorEmailContent(
-        "test",
-        "c5bb3ebbff986e2c93184daa38551ec26d4b06ee",
-        "https://github.com/postil-dev/postil/actions/runs/29654572437",
-      ),
-      privateMonitoringIncidentEmailContent(
-        {
-          kind: "opened",
-          severity: "critical",
-          summary: "Review worker heartbeat is stale",
-          detail: "No recent worker heartbeat has been recorded.",
-        },
-        "https://postil.dev/operator#monitoring",
-      ),
-      privateMonitoringIncidentEmailContent(
-        {
-          kind: "reminder",
-          severity: "warning",
-          summary: "Billing reconciliation needs attention",
-          detail: "The incident remains open.",
-        },
-        "https://postil.dev/operator#monitoring",
-      ),
-      privateMonitoringIncidentEmailContent(
-        {
-          kind: "resolved",
-          severity: "critical",
-          summary: "Review worker heartbeat recovered",
-          detail: "The worker heartbeat is fresh.",
-        },
-        "https://postil.dev/operator#monitoring",
-      ),
-      privateMonitoringPassFailureEmailContent("https://postil.dev"),
     ];
 
-    expect(content).toHaveLength(16);
+    expect(content).toHaveLength(11);
     for (const message of content) {
       expect(message.title.length).toBeGreaterThan(5);
       expect(message.summary.length).toBeGreaterThan(10);
@@ -170,7 +141,7 @@ describe("outbound email inventory", () => {
       .map(([path]) => path)
       .sort();
     expect(directSenders).toEqual([
-      "scripts/send-production-monitor-alert.ts",
+      "src/lib/customer-notification-email.ts",
       "src/lib/email-verification.ts",
       "src/lib/operator-notifications.ts",
     ]);

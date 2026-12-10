@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { and, desc, eq, inArray, isNotNull, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 
 import { validateApiBase } from "@/lib/api-base";
 import { calculateUsageCostMicrosForModel } from "@/lib/billing-credits";
@@ -17,14 +17,25 @@ import {
   providerModeMatchesRepositoryAccess,
 } from "@/lib/private-repository-entitlement";
 import { getSealingKey, unseal } from "@/lib/crypto/seal";
-import { getDb, getPool, schema } from "@/lib/db";
-import { hostedInferenceAvailable, optionalEnv } from "@/lib/env";
+import { getDb, getPool, schema, type Database } from "@/lib/db";
+import {
+  hostedInferenceAvailable,
+  hostedInferenceEnabled,
+  optionalEnv,
+} from "@/lib/env";
 import {
   classifyOperationalModelIncidents,
   ingestEnvelope,
+  isEnvelopeOperationallyUnavailable,
+  isReviewCoverageCapacityFailure,
+  type Envelope,
 } from "@/lib/envelope";
 import { getInstallationToken } from "@/lib/github/app-auth";
-import { observeGitHubReviewThreads } from "@/lib/github/publication-threads";
+import { withReviewDecisionScopeLock } from "@/lib/finding-approvals";
+import {
+  observeGitHubReviewThreads,
+  resolveGitHubReviewThreads,
+} from "@/lib/github/publication-threads";
 import { fetchRepositorySummary } from "@/lib/github/installation-sync";
 import {
   ADVISORY_CHECK_NAME,
@@ -37,6 +48,7 @@ import {
   createCheckRun,
   findCheckRunByExternalId,
   getPullRequestReviewContext,
+  incrementalBaselineUsable,
   verifyCompletedCheckRun,
   type ExpectedCheckRunIdentity,
 } from "@/lib/github/checks";
@@ -53,7 +65,7 @@ import {
   createOwnerConfigStore,
   resolveOwnerGithubConfig,
 } from "@/lib/github/owner-config";
-import { configuredPublicOrigin } from "@/lib/oauth";
+import { configuredPublicOrigin, reviewDetailsUrl } from "@/lib/oauth";
 import {
   reconcileConservativeHostedReviewSpend,
   reconcileHostedReviewSpendFromReceipt,
@@ -69,10 +81,25 @@ import {
   type ExternalSideEffectLease,
   type ReviewJobPayload,
 } from "@/lib/queue";
-import { normalizeReviewTriggerContext } from "@/lib/review-trigger";
-import { redactAndTruncate, redactSecrets } from "@/lib/redact";
 import {
-  persistReviewCompletionWithGateMode,
+  normalizeReviewTriggerContext,
+  reviewRequiresFullDiff,
+} from "@/lib/review-trigger";
+import {
+  claimReusableLargeReviewReservation,
+  hashEffectiveReviewConfiguration,
+  PostgresLargeReviewAttemptStore,
+  privateUpstreamAllowed,
+  providerIdentity,
+  startLargeReviewProviderProxy,
+  type LargeReviewProviderProxy,
+} from "@/lib/large-review-resume";
+import { redactAndTruncate, redactSecrets } from "@/lib/redact";
+import { writeReviewFeedbackFile } from "@/lib/review-feedback";
+import {
+  completeReviewPublicationLifecycle,
+  finalizeStagedReviewCompletionWithGateMode,
+  stageReviewCompletionCandidate,
   type ReviewCompletionInput,
 } from "@/lib/review-completion";
 import {
@@ -80,11 +107,23 @@ import {
   getOrganizationGateEnabled,
 } from "@/lib/gate-mode";
 import { discoverPreventionCommands } from "@/lib/review-guidance";
-import { HOSTED_REVIEW_UNAVAILABLE_MESSAGE } from "@/lib/review-outcome";
+import {
+  HOSTED_ALLOWANCE_UNAVAILABLE_MESSAGE,
+  HOSTED_REVIEW_UNAVAILABLE_MESSAGE,
+  PUBLICATION_INELIGIBLE_MESSAGE,
+} from "@/lib/review-outcome";
+import {
+  HostedInferenceReleaseDarkError,
+  publicationLifecycleReleaseActivated,
+} from "@/lib/release-job-rollout";
 import { shouldSendPreventionHint } from "@/lib/review-prevention-db";
 import {
+  consumePrivateWorkerRehearsalAfterStaging,
+  WorkerInterruptionRehearsalError,
+} from "@/lib/private-worker-rehearsal";
+import {
   applyPublicationThreadObservations,
-  getPullRequestPublicationCommentIds,
+  getPullRequestPublicationThreadPlan,
   readPublicationReceipt,
   type PublicationReceipt,
 } from "@/lib/publication-receipt";
@@ -107,10 +146,28 @@ class OperationalError extends Error {}
 
 class TerminalReviewError extends OperationalError {}
 
+export class ReviewCoverageCapacityError extends TerminalReviewError {
+  override name = "ReviewCoverageCapacityError";
+
+  constructor(readonly unreviewedHunks: number) {
+    super(`Review incomplete: the request limit left ${unreviewedHunks} source ${unreviewedHunks === 1 ? "hunk" : "hunks"} unreviewed. Partial findings are retained; this review cannot pass.`);
+  }
+}
+
 export class WorkerShutdownError extends OperationalError {
   constructor() {
     super("review interrupted by worker shutdown");
     this.name = "WorkerShutdownError";
+  }
+}
+
+export class ReviewPublicationReconciliationError extends OperationalError {
+  constructor(
+    message = "review publication reconciliation is pending",
+    readonly reconciliationStartedAt = new Date(),
+  ) {
+    super(message);
+    this.name = "ReviewPublicationReconciliationError";
   }
 }
 
@@ -173,6 +230,7 @@ export function buildCliEnv(
     MODEL_API_KEY: "",
     POSTIL_API_KEY: "",
     OPENROUTER_API_KEY: "",
+    OPENROUTER_MANAGEMENT_API_KEY: "",
     LLM_API_KEY: "",
     OPENAI_API_KEY: "",
     ANTHROPIC_API_KEY: "",
@@ -321,10 +379,24 @@ interface CliResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  interrupted: boolean;
 }
 
 const REQUIRED_HOSTED_PUBLICATION_FAILURE =
   /required hosted (?:check )?publication failed/i;
+
+// The publication receipt carries no structured field for why the CLI left a
+// check-run incomplete; its stderr text is the only signal available. A moved
+// pull request head is the one reason worth distinguishing from a transient
+// forge failure: a check-run for a snapshot that no longer exists can never
+// report completed, so it must never be handed to indefinite reconciliation.
+const PULL_REQUEST_SNAPSHOT_CHANGED =
+  /pull request snapshot changed after review/i;
+
+/** True when the CLI declined to publish because the reviewed head moved. */
+export function publicationSkippedForChangedSnapshot(stderr: string): boolean {
+  return PULL_REQUEST_SNAPSHOT_CHANGED.test(stderr);
+}
 
 /**
  * A strict hosted CLI can compute and emit a complete envelope before one of
@@ -333,9 +405,16 @@ const REQUIRED_HOSTED_PUBLICATION_FAILURE =
  * durable reconciliation. Other exit-2 results remain operational failures.
  */
 export function ingestCompletedHostedReview(
-  result: Pick<CliResult, "exitCode" | "stdout" | "stderr">,
+  result: Pick<CliResult, "exitCode" | "stdout" | "stderr"> & {
+    interrupted?: boolean;
+  },
   sensitiveValues: string[] = [],
 ) {
+  // The CLI emits the complete envelope before any forge I/O. A late worker
+  // interruption can therefore terminate the process with no exit code after
+  // GitHub accepted both terminal checks. The validated envelope, not the
+  // signal-derived exit status, is the durable recovery input in that case.
+  if (result.interrupted) return ingestEnvelope(result.stdout);
   if (result.exitCode === 0 || result.exitCode === 1) {
     return ingestEnvelope(result.stdout);
   }
@@ -359,6 +438,7 @@ export function ingestCompletedHostedReview(
 interface CliObservers {
   onStderrLine?: (line: string) => void;
   signal?: AbortSignal;
+  preserveOutputOnInterrupt?: boolean;
 }
 
 const POSTIL_CLI_VERSION_TIMEOUT_MS = 3_000;
@@ -596,11 +676,11 @@ export function runCli(
       settled = true;
       cleanup();
       stderrLines.end();
-      if (interrupted) {
+      if (interrupted && !observers.preserveOutputOnInterrupt) {
         reject(new WorkerShutdownError());
         return;
       }
-      resolvePromise({ exitCode: code, stdout, stderr, timedOut });
+      resolvePromise({ exitCode: code, stdout, stderr, timedOut, interrupted });
     });
   });
 }
@@ -609,6 +689,363 @@ function throwIfWorkerStopping(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new WorkerShutdownError();
   }
+}
+
+function reviewUsageFromEnvelope(
+  envelope: Envelope,
+  input: { orgId: number | null; repositoryId: number; byok: boolean },
+): ReviewCompletionInput["usage"] {
+  return (
+    envelope.modelUsage ?? [
+      {
+        model: envelope.modelUsed,
+        promptTokens: envelope.usage.promptTokens,
+        completionTokens: envelope.usage.completionTokens,
+      },
+    ]
+  ).map((entry) => ({
+    orgId: input.orgId,
+    repositoryId: input.repositoryId,
+    promptTokens: entry.promptTokens,
+    completionTokens: entry.completionTokens,
+    modelUsed: entry.model,
+    costMicros: calculateUsageCostMicrosForModel(
+      entry.model,
+      entry.promptTokens,
+      entry.completionTokens,
+    ),
+    billingScope: input.byok
+      ? ("analytics" as const)
+      : ("private_hosted" as const),
+  }));
+}
+
+/** Failed inference evidence becomes visible only with its terminal state. */
+export async function failHostedReviewAttempt(
+  db: Pick<Database, "update">,
+  input: { reviewId: number; errorMessage: string; envelope?: Envelope },
+) {
+  return db.update(schema.reviews)
+    .set({
+      status: "failed",
+      errorMessage: input.errorMessage,
+      finishedAt: new Date(),
+      ...(input.envelope ? {
+        envelope: input.envelope,
+        silent: input.envelope.silent,
+        engineGateFailing: input.envelope.gate.failing,
+      } : {}),
+    })
+    .where(and(eq(schema.reviews.id, input.reviewId), eq(schema.reviews.status, "running")))
+    .returning({ id: schema.reviews.id });
+}
+
+/** Failed completed inference settles before its cached output can be discarded. */
+export async function settleFailedHostedReviewAttempt(
+  db: Database,
+  input: Omit<Parameters<typeof reconcileHostedReviewSpendFromReceipt>[1], "reservationId" | "usage"> & {
+    reservationId: string | null;
+    usage: ReviewCompletionInput["usage"];
+  },
+  proxy: Pick<LargeReviewProviderProxy, "discardCompletedRun"> | undefined,
+): Promise<void> {
+  try {
+    if (input.reservationId) {
+      await reconcileHostedReviewSpendFromReceipt(db, {
+        ...input,
+        reservationId: input.reservationId,
+      });
+    } else {
+      await db.transaction(async (tx) => {
+        await tx.select({ id: schema.reviews.id }).from(schema.reviews)
+          .where(eq(schema.reviews.id, input.reviewId)).for("update");
+        const existing = await tx.select({ id: schema.usageEvents.id }).from(schema.usageEvents)
+          .where(eq(schema.usageEvents.reviewId, input.reviewId)).limit(1);
+        if (existing.length === 0 && input.usage.length > 0) {
+          await tx.insert(schema.usageEvents).values(input.usage.map((usage) => ({
+            ...usage, reviewId: input.reviewId, triggerSource: input.triggerSource,
+          })));
+        }
+      });
+    }
+    await proxy?.discardCompletedRun();
+  } catch (error) {
+    throw new PermanentJobError(
+      `failed review accounting or artifact retirement could not complete safely: ${redactSecrets(error)}`,
+    );
+  }
+}
+
+async function reconcileReviewPublicationLifecycle(input: {
+  pool: import("pg").Pool;
+  token: string;
+  reviewId: number;
+  reviewPublicId: string;
+  repositoryId: number;
+  repoFullName: string;
+  prNumber: number;
+  signal?: AbortSignal;
+}): Promise<number> {
+  return withReviewDecisionScopeLock(
+    input.pool,
+    input.reviewId,
+    async (lockedDb) => {
+      const threadPlan = await getPullRequestPublicationThreadPlan(
+        lockedDb,
+        input.repositoryId,
+        input.prNumber,
+      );
+      const observed = await observeGitHubReviewThreads(
+        input.token,
+        input.repoFullName,
+        input.prNumber,
+        threadPlan.commentIds,
+        input.signal,
+      );
+      const observations = await resolveGitHubReviewThreads(
+        input.token,
+        observed,
+        threadPlan.resolveCommentIds,
+        input.signal,
+      );
+      await applyPublicationThreadObservations(lockedDb, observations);
+      await completeReviewPublicationLifecycle(lockedDb, {
+        reviewId: input.reviewId,
+        reviewPublicId: input.reviewPublicId,
+      });
+      return observations.length;
+    },
+  );
+}
+
+export async function resumeStagedReviewCompletion(input: {
+  db: Database;
+  pool: import("pg").Pool;
+  payload: ReviewJobPayload;
+  installation: { id: number; orgId: number | null; orgSlug: string | null };
+  repository: { id: number; githubRepoId: number; fullName: string };
+  signal?: AbortSignal;
+}): Promise<boolean> {
+  const { db, pool, payload, installation, repository, signal } = input;
+  const trigger = normalizeReviewTriggerContext(payload.trigger);
+  const selection = {
+    id: schema.reviews.id,
+    publicId: schema.reviews.publicId,
+    status: schema.reviews.status,
+    repositoryId: schema.reviews.repositoryId,
+    sourceOrgId: schema.reviews.sourceOrgId,
+    sourceInstallationId: schema.reviews.sourceInstallationId,
+    sourceGithubInstallationId: schema.reviews.sourceGithubInstallationId,
+    sourceGithubRepoId: schema.reviews.sourceGithubRepoId,
+    sourceRepoFullName: schema.reviews.sourceRepoFullName,
+    prNumber: schema.reviews.prNumber,
+    headSha: schema.reviews.headSha,
+    baseSha: schema.reviews.baseSha,
+    envelope: schema.reviews.envelope,
+    advisoryCheckRunId: schema.reviews.advisoryCheckRunId,
+    gateCheckRunId: schema.reviews.gateCheckRunId,
+    finishedAt: schema.reviews.finishedAt,
+    publicationStagedAt: schema.reviewPublicationReceipts.observedAt,
+  };
+  const stagedReview = payload.recoveryReviewId
+    ? (
+        await db
+          .select(selection)
+          .from(schema.reviews)
+          .leftJoin(
+            schema.reviewPublicationReceipts,
+            eq(schema.reviewPublicationReceipts.reviewId, schema.reviews.id),
+          )
+          .where(eq(schema.reviews.id, payload.recoveryReviewId))
+          .limit(1)
+      )[0]
+    : (
+        await db
+          .select(selection)
+          .from(schema.reviews)
+          .leftJoin(
+            schema.reviewPublicationReceipts,
+            eq(schema.reviewPublicationReceipts.reviewId, schema.reviews.id),
+          )
+          .where(
+            and(
+              eq(schema.reviews.repositoryId, repository.id),
+              eq(schema.reviews.prNumber, payload.prNumber),
+              eq(schema.reviews.headSha, payload.headSha),
+              eq(schema.reviews.baseSha, payload.baseSha),
+              eq(schema.reviews.triggerSource, trigger.source),
+              eq(schema.reviews.triggerContext, trigger),
+              eq(schema.reviews.status, "running"),
+              isNotNull(schema.reviews.envelope),
+            ),
+          )
+          .orderBy(desc(schema.reviews.id))
+          .limit(1)
+      )[0];
+  if (!stagedReview) {
+    if (payload.recoveryReviewId !== undefined) {
+      throw new PermanentJobError("review publication recovery row is missing");
+    }
+    return false;
+  }
+  if (
+    stagedReview.repositoryId !== repository.id ||
+    stagedReview.sourceOrgId !== payload.sourceOrgId ||
+    stagedReview.sourceInstallationId !== payload.sourceInstallationId ||
+    stagedReview.sourceGithubInstallationId !== payload.installationId ||
+    stagedReview.sourceGithubRepoId !== payload.githubRepoId ||
+    stagedReview.sourceRepoFullName !== payload.repoFullName ||
+    stagedReview.prNumber !== payload.prNumber ||
+    stagedReview.headSha !== payload.headSha ||
+    stagedReview.baseSha !== payload.baseSha
+  ) {
+    throw new PermanentJobError("review publication recovery identity changed");
+  }
+  if (
+    stagedReview.status !== "running" &&
+    stagedReview.status !== "completed"
+  ) {
+    console.warn(
+      `review publication recovery ${stagedReview.id} is already ${stagedReview.status}`,
+    );
+    return true;
+  }
+  if (
+    !stagedReview.envelope ||
+    stagedReview.advisoryCheckRunId == null ||
+    stagedReview.gateCheckRunId == null
+  ) {
+    throw new PermanentJobError("review publication recovery state is incomplete");
+  }
+
+  const token = await translateWorkerAbort(
+    getInstallationToken(payload.installationId, signal),
+    signal,
+  );
+  const currentRepository = await translateWorkerAbort(
+    fetchRepositorySummary(token, payload.repoFullName, signal),
+    signal,
+  );
+  if (
+    currentRepository.id !== payload.githubRepoId ||
+    currentRepository.full_name !== payload.repoFullName
+  ) {
+    throw new PermanentJobError(
+      "review publication recovery repository identity changed",
+    );
+  }
+  const operationallyUnavailable = isEnvelopeOperationallyUnavailable(
+    stagedReview.envelope,
+  );
+  const detailsUrl = reviewDetailsUrl(
+    stagedReview.publicId,
+    installation.orgSlug,
+  );
+  const reconciliationStartedAt =
+    stagedReview.finishedAt ?? stagedReview.publicationStagedAt ?? new Date();
+  try {
+    await verifyCompletedCheckRun(
+      token,
+      payload.repoFullName,
+      {
+        id: stagedReview.advisoryCheckRunId,
+        name: ADVISORY_CHECK_NAME,
+        externalId: checkRunExternalId(stagedReview.publicId, "review"),
+        headSha: payload.headSha,
+        conclusion: operationallyUnavailable ? "failure" : "success",
+        requireOutput: true,
+        detailsUrl,
+      },
+      signal,
+    );
+    if (stagedReview.status === "running") {
+      const reservation = (
+        await db
+          .select({ id: schema.hostedUsageReservations.id })
+          .from(schema.hostedUsageReservations)
+          .where(eq(schema.hostedUsageReservations.reviewId, stagedReview.id))
+          .limit(1)
+      )[0];
+      const completion = await finalizeStagedReviewCompletionWithGateMode(
+        db,
+        {
+          reviewId: stagedReview.id,
+          usage: reviewUsageFromEnvelope(stagedReview.envelope, {
+            orgId: installation.orgId,
+            repositoryId: repository.id,
+            byok: !reservation,
+          }),
+          hostedUsageReservationId: reservation?.id ?? null,
+          usageAccountingComplete:
+            stagedReview.envelope.usageAccountingComplete === true,
+          queueGateStateSync: false,
+        },
+        installation.orgId,
+      );
+      if (!completion.completed) {
+        throw new ReviewPublicationReconciliationError(
+          "review publication recovery lost its terminal-state race",
+        );
+      }
+    }
+    await reconcileReviewPublicationLifecycle({
+      pool,
+      token,
+      reviewId: stagedReview.id,
+      reviewPublicId: stagedReview.publicId,
+      repositoryId: repository.id,
+      repoFullName: payload.repoFullName,
+      prNumber: payload.prNumber,
+      signal,
+    });
+    void import("@/worker/runner").then(({ triggerQueueDrain }) =>
+      triggerQueueDrain("gate-state-sync"),
+    );
+    console.log(`review publication recovery ${stagedReview.id} completed`);
+    return true;
+  } catch (error) {
+    if (signal?.aborted) throw new WorkerShutdownError();
+    if (error instanceof ReviewPublicationReconciliationError) throw error;
+    throw new ReviewPublicationReconciliationError(
+      redactSecrets(error),
+      reconciliationStartedAt,
+    );
+  }
+}
+
+/**
+ * Baseline for an incremental re-review: the newest completed review of the
+ * pull request that issued a verdict. A review whose envelope carries an
+ * operational sentinel reviewed nothing, so anchoring the next incremental
+ * diff on its head would skip every change that failed review never read.
+ */
+export async function loadIncrementalReviewBaseline(
+  db: Database,
+  repositoryId: number,
+  prNumber: number,
+): Promise<typeof schema.reviews.$inferSelect | undefined> {
+  return (
+    await db
+      .select()
+      .from(schema.reviews)
+      .where(
+        and(
+          eq(schema.reviews.repositoryId, repositoryId),
+          eq(schema.reviews.prNumber, prNumber),
+          eq(schema.reviews.status, "completed"),
+          isNotNull(schema.reviews.envelope),
+          sql`NOT EXISTS (
+            SELECT 1 FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(${schema.reviews.envelope} -> 'findings') = 'array'
+                THEN ${schema.reviews.envelope} -> 'findings' ELSE '[]'::jsonb END
+            ) AS finding
+            WHERE finding ->> 'path' IN ('.postil/provider', '.postil/model-output', '.postil/operational')
+          )`,
+        ),
+      )
+      .orderBy(desc(schema.reviews.finishedAt))
+      .limit(1)
+  )[0];
 }
 
 /**
@@ -671,12 +1108,6 @@ export async function runReviewJob(
       `review job cannot start: unknown installation ${payload.installationId}`,
     );
   }
-  if (installation.suspended) {
-    throw new PermanentJobError(
-      `review job cannot start: installation ${payload.installationId} is suspended`,
-    );
-  }
-
   const repository = (
     await db
       .select()
@@ -689,9 +1120,38 @@ export async function runReviewJob(
       )
       .limit(1)
   )[0];
-  if (!repository || !repository.enabled || repository.fullName !== payload.repoFullName) {
+  if (!repository || repository.fullName !== payload.repoFullName) {
     throw new PermanentJobError(
-      `review job cannot start: repository ${payload.repoFullName} is missing or disabled`,
+      `review job cannot start: repository ${payload.repoFullName} is missing`,
+    );
+  }
+  const releaseSha = optionalEnv("POSTIL_RELEASE_SHA");
+  if (
+    releaseSha &&
+    !(await publicationLifecycleReleaseActivated(getPool()))
+  ) {
+    throw new HostedInferenceReleaseDarkError(releaseSha);
+  }
+  if (
+    await resumeStagedReviewCompletion({
+      db,
+      pool: getPool(),
+      payload,
+      installation,
+      repository,
+      signal,
+    })
+  ) {
+    return;
+  }
+  if (installation.suspended) {
+    throw new PermanentJobError(
+      `review job cannot start: installation ${payload.installationId} is suspended`,
+    );
+  }
+  if (!repository.enabled) {
+    throw new PermanentJobError(
+      `review job cannot start: repository ${payload.repoFullName} is disabled`,
     );
   }
   const signedOrStoredPrivate =
@@ -705,10 +1165,17 @@ export async function runReviewJob(
       `review job cannot start: repository ${payload.repoFullName} is not entitled to inference`,
     );
   }
+  // Validate the configured origin before inserting any review. A bad
+  // deployment setting must not create a row whose check-runs cannot link to it.
+  configuredPublicOrigin();
   const llm = await resolveLlmConfig(installation.orgId);
   const hostedReviewUnavailable =
     !llm.byok && !(await hostedInferenceAvailable(getPool()));
   if (hostedReviewUnavailable) {
+    const releaseSha = optionalEnv("POSTIL_RELEASE_SHA");
+    if (hostedInferenceEnabled() && releaseSha) {
+      throw new HostedInferenceReleaseDarkError(releaseSha);
+    }
     const trigger = normalizeReviewTriggerContext(payload.trigger);
     const paused = await claimPausedHostedReview(
       db,
@@ -728,6 +1195,7 @@ export async function runReviewJob(
       {
         installationId: payload.installationId,
         repoFullName: payload.repoFullName,
+        orgSlug: installation.orgSlug,
         checkRunsMayExist: false,
       },
     );
@@ -810,32 +1278,54 @@ export async function runReviewJob(
     authorLogin = context.authorLogin;
   }
 
-  // Incremental re-review: baseline = last completed review of this PR.
-  const baseline = (
-    await db
-      .select()
-      .from(schema.reviews)
-      .where(
-        and(
-          eq(schema.reviews.repositoryId, repository.id),
-          eq(schema.reviews.prNumber, payload.prNumber),
-          eq(schema.reviews.status, "completed"),
-          isNotNull(schema.reviews.envelope),
-        ),
-      )
-      .orderBy(desc(schema.reviews.finishedAt))
-      .limit(1)
-  )[0];
+  const baseline = await loadIncrementalReviewBaseline(
+    db,
+    repository.id,
+    payload.prNumber,
+  );
   const preventionHint = await shouldSendPreventionHint(
     db,
     repository.id,
     payload.prNumber,
   );
-  // Validate the configured origin before inserting a running review. A bad
-  // deployment setting must not create a row that only the watchdog can close.
-  const publicOrigin = configuredPublicOrigin();
-
   const trigger = normalizeReviewTriggerContext(payload.trigger);
+  let forceFullReview = reviewRequiresFullDiff({
+    requested: payload.forceFullReview === true,
+    baselineBaseSha: baseline?.baseSha,
+    currentBaseSha: payload.baseSha,
+  });
+  if (!forceFullReview && baseline) {
+    // A rebase or force-push can replace the reviewed commits while keeping
+    // the same base, which no payload field reveals. The CLI refuses an
+    // incremental diff whose baseline is no longer an ancestor and the review
+    // ends with no verdict, so ask the forge up front and fall back to a full
+    // review. A compare failure falls back too: a full review is always
+    // complete, just costlier.
+    try {
+      const usable = await translateWorkerAbort(
+        incrementalBaselineUsable(
+          token,
+          payload.repoFullName,
+          baseline.headSha,
+          payload.headSha,
+          signal,
+        ),
+        signal,
+      );
+      if (!usable) {
+        forceFullReview = true;
+        console.log(
+          `review for ${payload.repoFullName}#${payload.prNumber}: baseline ${baseline.headSha.slice(0, 12)} is no longer an ancestor of ${payload.headSha.slice(0, 12)}; running a full review`,
+        );
+      }
+    } catch (error) {
+      if (error instanceof WorkerShutdownError) throw error;
+      forceFullReview = true;
+      console.log(
+        `review for ${payload.repoFullName}#${payload.prNumber}: baseline ancestry check failed (${redactSecrets(error)}); running a full review`,
+      );
+    }
+  }
   const reviewValues = {
     repositoryId: repository.id,
     sourceOrgId: payload.sourceOrgId,
@@ -848,9 +1338,13 @@ export async function runReviewJob(
     authorLogin: authorLogin ?? null,
     headSha: payload.headSha,
     baseSha: payload.baseSha,
-    sinceSha: baseline?.headSha ?? null,
+    sinceSha: forceFullReview ? null : (baseline?.headSha ?? null),
     triggerSource: trigger.source,
     triggerContext: trigger,
+    // The database marks the review as lifecycle-gated when its publication
+    // envelope is staged. Keep reconciliation absent until GitHub confirms
+    // the terminal thread state.
+    publicationLifecycleReconciledAt: null,
     queuedAt: timing.queuedAt,
     startedAt: timing.startedAt,
   };
@@ -864,13 +1358,7 @@ export async function runReviewJob(
   const publicId = inserted?.publicId;
   if (reviewId === undefined || !publicId)
     throw new Error("review insert returned no row");
-  const detailsUrl =
-    publicOrigin && installation.orgSlug
-      ? new URL(
-          `/orgs/${encodeURIComponent(installation.orgSlug)}/runs/${publicId}`,
-          publicOrigin,
-        ).toString()
-      : undefined;
+  const detailsUrl = reviewDetailsUrl(publicId, installation.orgSlug);
 
   const reviewLog = new ReviewLogWriter(reviewId);
   reviewLog.line(
@@ -885,12 +1373,15 @@ export async function runReviewJob(
   let sensitiveValues: string[] = [];
   let hostedUsageReservationId: string | null = null;
   let cliStarted = false;
-  let publicationStarted = false;
+  let completionStaged = false;
   let receiptUsageForRace: ReviewCompletionInput["usage"] | undefined;
   let usageAccountingCompleteForRace = false;
+  let failedAttemptEnvelope: Envelope | undefined;
   let advisoryCheckRunMayExist = false;
   let gateCheckRunMayExist = false;
   let gateEnabled = false;
+  let cliVersion = "unavailable";
+  let largeReviewProxy: LargeReviewProviderProxy | undefined;
   const leaseAbortController = new AbortController();
   const reviewSignal = signal
     ? AbortSignal.any([signal, leaseAbortController.signal])
@@ -942,6 +1433,7 @@ export async function runReviewJob(
             name: ADVISORY_CHECK_NAME,
             externalId: advisoryCheckExternalId,
             headSha: payload.headSha,
+            detailsUrl,
           },
         }),
     ...(gateCheckRunId === undefined
@@ -952,6 +1444,7 @@ export async function runReviewJob(
             name: GATE_CHECK_NAME,
             externalId: gateCheckExternalId,
             headSha: payload.headSha,
+            detailsUrl,
           },
         }),
     publicationIncomplete,
@@ -964,9 +1457,8 @@ export async function runReviewJob(
     reviewLog.setSensitiveValues(sensitiveValues);
     if (!(await publicationAuthorized())) {
       reviewLog.line("publication cancelled before forge writes");
-      throw new TerminalReviewError("pull request is no longer eligible for publication");
+      throw new TerminalReviewError(PUBLICATION_INELIGIBLE_MESSAGE);
     }
-    publicationStarted = true;
     onPublicationStarted?.();
     const superseded = await supersedeActiveReviews({
       repositoryId: repository.id,
@@ -975,6 +1467,7 @@ export async function runReviewJob(
       repoFullName: payload.repoFullName,
       token,
       excludeReviewId: reviewId,
+      orgSlug: installation.orgSlug,
     });
     if (superseded > 0)
       reviewLog.line(`superseded ${superseded} earlier active review(s)`);
@@ -984,7 +1477,11 @@ export async function runReviewJob(
       payload.repoFullName,
       ADVISORY_CHECK_NAME,
       payload.headSha,
-      { signal: reviewSignal, externalId: advisoryCheckExternalId },
+      // Both check runs point at the same review page. Without this the
+      // advisory run falls back to GitHub's default target, which is the
+      // App's homepage, so "View more details" leaves the reader to find
+      // the run themselves.
+      { signal: reviewSignal, externalId: advisoryCheckExternalId, detailsUrl },
     ).catch((error) => {
       advisoryCheckRunMayExist =
         error instanceof AmbiguousCheckRunCreationError;
@@ -999,7 +1496,11 @@ export async function runReviewJob(
       payload.repoFullName,
       GATE_CHECK_NAME,
       payload.headSha,
-      { signal: reviewSignal, externalId: gateCheckExternalId },
+      {
+        signal: reviewSignal,
+        externalId: gateCheckExternalId,
+        detailsUrl,
+      },
     ).catch((error) => {
       gateCheckRunMayExist = error instanceof AmbiguousCheckRunCreationError;
       throw error;
@@ -1017,78 +1518,9 @@ export async function runReviewJob(
     }
 
     throwIfWorkerStopping(reviewSignal);
-    reviewLog.line(await postilCliVersionLogLine());
-    const spendReservation = !llm.byok
-      ? await reserveHostedReviewSpend(db, {
-          orgId: installation.orgId,
-          reviewId,
-          usesByok: llm.byok,
-        })
-      : null;
-    if (spendReservation && !spendReservation.allowed) {
-      const message =
-        "Hosted inference allowance is unavailable or fully reserved.";
-      const settled = await db.transaction(async (tx) => {
-        const failedRows = await tx
-          .update(schema.reviews)
-          .set({
-            status: "failed",
-            errorMessage: message,
-            finishedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(schema.reviews.id, reviewId),
-              eq(schema.reviews.status, "running"),
-            ),
-          )
-          .returning({ id: schema.reviews.id });
-        if (failedRows.length === 0) return false;
-        await tx.insert(schema.jobs).values({
-          kind: "check-run-cleanup",
-          payload: {
-            installationId: payload.installationId,
-            repoFullName: payload.repoFullName,
-            advisoryCheckRunId,
-            gateCheckRunId,
-            headSha: payload.headSha,
-            advisoryCheckExternalId,
-            gateCheckExternalId,
-            advisoryCheckRunMayExist,
-            gateCheckRunMayExist,
-            message,
-            detailsUrl,
-            intent: "fail",
-          },
-          maxAttempts: 5,
-        });
-        return true;
-      });
-      if (settled) {
-        await failCheckRuns(
-          token,
-          payload.repoFullName,
-          advisoryCheckRunId,
-          gateCheckRunId,
-          message,
-          undefined,
-          false,
-          detailsUrl,
-          expectedFailureCheckRuns(),
-          gateEnabled,
-        );
-      }
-      reviewLog.line(
-        "hosted inference reservation denied before provider access",
-      );
-      console.warn(
-        `review job skipped: private repository ${payload.repoFullName} has no hosted inference capacity`,
-      );
-      return;
-    }
-    hostedUsageReservationId = spendReservation?.reservationId ?? null;
-    if (hostedUsageReservationId)
-      reviewLog.line("hosted inference spend reserved");
+    const cliVersionLine = await postilCliVersionLogLine();
+    cliVersion = cliVersionLine.replace(/^postil CLI version /, "");
+    reviewLog.line(cliVersionLine);
 
     const args = [
       "review",
@@ -1097,6 +1529,9 @@ export async function runReviewJob(
       // Remote CLI invocations are local-only by default. The hosted worker is
       // the explicit publication boundary, so it must opt in deliberately.
       "--publish",
+      // The CLI publishes only the advisory result. The worker completes the
+      // merge gate after the envelope and accounting are terminal in Postil.
+      "--defer-gate-check",
       "--repo",
       payload.repoFullName,
       "--pr",
@@ -1117,12 +1552,8 @@ export async function runReviewJob(
       await writeFile(baselinePath, JSON.stringify(baseline.envelope));
       // Absolute: the CLI resolves --baseline against its own cwd, which is
       // the per-review work dir below, not the worker's.
-      args.push(
-        "--since-sha",
-        baseline.headSha,
-        "--baseline",
-        resolve(baselinePath),
-      );
+      if (!forceFullReview) args.push("--since-sha", baseline.headSha);
+      args.push("--baseline", resolve(baselinePath));
     }
     args.push("--output", "json");
 
@@ -1210,41 +1641,186 @@ export async function runReviewJob(
       `configuration materialized (${configFiles.length > 0 ? configFiles.join(", ") : "no overrides"})`,
     );
 
+    const feedbackFile = "review-feedback.json";
+    const hasReviewFeedback = await writeReviewFeedbackFile(
+      join(workDir, feedbackFile),
+      payload,
+    );
+    const configurationSha256 = await hashEffectiveReviewConfiguration(
+      workDir,
+      hasReviewFeedback ? [...configFiles, feedbackFile] : configFiles,
+    );
+    const durableRunIdentity = {
+      repositoryId: repository.id,
+      prNumber: payload.prNumber,
+      cliVersion,
+      configurationSha256,
+      providerIdentity: providerIdentity({
+        ...llm,
+        identityKey: getSealingKey(),
+      }),
+      headSha: payload.headSha,
+      baseSha: payload.baseSha,
+      retryLineage: timing.lease
+        ? `review-job:${timing.lease.id}`
+        : `review:${reviewId}`,
+    };
+    let expectedRunKey: string | undefined;
+    if (!llm.byok) {
+      const reusableReservation = await claimReusableLargeReviewReservation(
+        db,
+        durableRunIdentity,
+        reviewId,
+      );
+      if (reusableReservation.kind === "conservatively-settled") {
+        throw new TerminalReviewError(
+          "large-review provider outcome was already conservatively settled",
+        );
+      }
+      if (reusableReservation.kind === "resume") {
+        hostedUsageReservationId = reusableReservation.reservationId;
+        expectedRunKey = reusableReservation.expectedRunKey;
+        reviewLog.line("hosted inference spend reservation resumed");
+      } else {
+        const spendReservation = await reserveHostedReviewSpend(db, {
+          orgId: installation.orgId,
+          reviewId,
+          usesByok: llm.byok,
+        });
+        if (spendReservation && !spendReservation.allowed) {
+          const message = HOSTED_ALLOWANCE_UNAVAILABLE_MESSAGE;
+          const settled = await db.transaction(async (tx) => {
+            const failedRows = await tx
+              .update(schema.reviews)
+              .set({
+                status: "failed",
+                errorMessage: message,
+                finishedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(schema.reviews.id, reviewId),
+                  eq(schema.reviews.status, "running"),
+                ),
+              )
+              .returning({ id: schema.reviews.id });
+            if (failedRows.length === 0) return false;
+            await tx.insert(schema.jobs).values({
+              kind: "check-run-cleanup",
+              payload: {
+                installationId: payload.installationId,
+                repoFullName: payload.repoFullName,
+                advisoryCheckRunId,
+                gateCheckRunId,
+                headSha: payload.headSha,
+                advisoryCheckExternalId,
+                gateCheckExternalId,
+                advisoryCheckRunMayExist,
+                gateCheckRunMayExist,
+                message,
+                detailsUrl,
+                intent: "fail",
+              },
+              maxAttempts: 5,
+            });
+            return true;
+          });
+          if (settled) {
+            await failCheckRuns(
+              token,
+              payload.repoFullName,
+              advisoryCheckRunId,
+              gateCheckRunId,
+              message,
+              undefined,
+              false,
+              detailsUrl,
+              expectedFailureCheckRuns(),
+              gateEnabled,
+            );
+          }
+          reviewLog.line(
+            "hosted inference reservation denied before provider access",
+          );
+          console.warn(
+            `review job skipped: private repository ${payload.repoFullName} has no hosted inference capacity`,
+          );
+          return;
+        }
+        hostedUsageReservationId = spendReservation.reservationId;
+        reviewLog.line("hosted inference spend reserved");
+      }
+    }
+    const allowPrivateUpstream = privateUpstreamAllowed({
+      byok: llm.byok,
+      configuredOptIn: optionalEnv("POSTIL_ALLOW_PRIVATE_API_BASE"),
+    });
+    const providerAddressFamily = optionalEnv("POSTIL_PROVIDER_ADDRESS_FAMILY", "auto");
+    if (providerAddressFamily !== "auto" && providerAddressFamily !== "ipv4") {
+      throw new Error("POSTIL_PROVIDER_ADDRESS_FAMILY must be auto or ipv4");
+    }
+    const activeLargeReviewProxy = await startLargeReviewProviderProxy({
+      upstreamApiBase: llm.apiBase,
+      apiFormat: llm.apiFormat,
+      additionalAuthHeader: llm.apiAuthHeader,
+      allowPrivateUpstream,
+      addressFamily: providerAddressFamily,
+      identity: durableRunIdentity,
+      runContext: {
+        currentReviewId: reviewId,
+        hostedReservationId: hostedUsageReservationId,
+        expectedRunKey,
+      },
+      store: new PostgresLargeReviewAttemptStore(db),
+    });
+    largeReviewProxy = activeLargeReviewProxy;
+
     sensitiveValues = [
       token,
       llm.apiKey,
       llm.apiAuthHeader,
       llm.apiAuthValue,
+      ...activeLargeReviewProxy.redactionValues,
     ].filter((value): value is string => Boolean(value));
     reviewLog.setSensitiveValues(sensitiveValues);
     throwIfWorkerStopping(reviewSignal);
-    const cliEnv = buildCliEnv(llm, {
-      GITHUB_TOKEN: token,
-      POSTIL_EXPECTED_GITHUB_REPO_ID: String(repository.githubRepoId),
-      ...(detailsUrl ? { POSTIL_DETAILS_URL: detailsUrl } : {}),
-      POSTIL_PREVENTION_HINT: preventionHint ? "1" : "0",
-      POSTIL_PREVENTION_COMMANDS_JSON: JSON.stringify(
-        preventionHint
-          ? await discoverPreventionCommands(token, payload.repoFullName)
-          : [],
-      ),
-      // The path is optional. A CLI without receipt support ignores it, and
-      // absence is persisted as legacy unknown.
-      POSTIL_PUBLICATION_RECEIPT_PATH: publicationReceiptPath,
-    });
+    const cliEnv = buildCliEnv(
+      { ...llm, apiBase: activeLargeReviewProxy.apiBase },
+      {
+        GITHUB_TOKEN: token,
+        POSTIL_ALLOW_PRIVATE_API_BASE: "1",
+        POSTIL_LARGE_REVIEW_PLAN_ENDPOINT: activeLargeReviewProxy.planEndpoint,
+        POSTIL_LARGE_REVIEW_PLAN_TOKEN: activeLargeReviewProxy.planToken,
+        POSTIL_EXPECTED_GITHUB_REPO_ID: String(repository.githubRepoId),
+        ...(detailsUrl ? { POSTIL_DETAILS_URL: detailsUrl } : {}),
+        POSTIL_PREVENTION_HINT: preventionHint ? "1" : "0",
+        POSTIL_PREVENTION_COMMANDS_JSON: JSON.stringify(
+          preventionHint
+            ? await discoverPreventionCommands(token, payload.repoFullName)
+            : [],
+        ),
+        // The path is optional. A CLI without receipt support ignores it, and
+        // absence is persisted as legacy unknown.
+        POSTIL_PUBLICATION_RECEIPT_PATH: publicationReceiptPath,
+        ...(hasReviewFeedback
+          ? { POSTIL_REVIEW_FEEDBACK_PATH: join(workDir, feedbackFile) }
+          : {}),
+      },
+    );
 
     if (!(await publicationAuthorized())) {
       reviewLog.line("publication cancelled before CLI start");
-      throw new TerminalReviewError("pull request is no longer eligible for publication");
+      throw new TerminalReviewError(PUBLICATION_INELIGIBLE_MESSAGE);
     }
     reviewLog.line("postil CLI spawned");
     cliStarted = true;
     const result = await runCli(args, cliEnv, workDir, {
       onStderrLine: (line) => reviewLog.line(`[stderr] ${line}`),
       signal: reviewSignal,
+      preserveOutputOnInterrupt: true,
     });
     reviewLog.line(
-      `postil CLI exited with code ${result.exitCode}${result.timedOut ? " after timeout" : ""}`,
+      `postil CLI exited with code ${result.exitCode}${result.timedOut ? " after timeout" : ""}${result.interrupted ? " during worker interruption" : ""}`,
     );
 
     if (result.timedOut) {
@@ -1260,15 +1836,43 @@ export async function runReviewJob(
       exitCode: result.exitCode,
       stdout: result.stdout,
       stderr: result.stderr,
+      interrupted: result.interrupted,
     }, sensitiveValues);
+    const snapshotChanged = publicationSkippedForChangedSnapshot(result.stderr);
+    const receiptUsage = reviewUsageFromEnvelope(ingested.envelope, {
+      orgId: installation.orgId,
+      repositoryId: repository.id,
+      byok: llm.byok,
+    });
+    const coverageReceipt = ingested.usageAccountingComplete &&
+      receiptUsage.length > 0 &&
+      receiptUsage.every((usage) => usage.costMicros !== null)
+      ? activeLargeReviewProxy.registeredCoverageReceipt()
+      : null;
     for (const incident of classifyOperationalModelIncidents(
       ingested.envelope,
+      coverageReceipt,
     )) {
       reportOperationalModelIncident(observabilityProcessGroup, incident);
     }
     reviewLog.line(
       `envelope ingested (${Buffer.byteLength(result.stdout)} bytes, ${ingested.envelope.findings.length} findings, gate ${ingested.gateFailing ? "failing" : "passing"})`,
     );
+    receiptUsageForRace = receiptUsage;
+    usageAccountingCompleteForRace = ingested.usageAccountingComplete;
+    failedAttemptEnvelope = ingested.envelope;
+    if (isReviewCoverageCapacityFailure(
+      ingested.envelope,
+      coverageReceipt,
+    )) {
+      throw new ReviewCoverageCapacityError(ingested.envelope.reviewCoverage!.receipt!.unreviewedHunks);
+    }
+    const advisoryConclusion = isEnvelopeOperationallyUnavailable(ingested.envelope)
+      ? "failure"
+      : "success";
+    if (advisoryConclusion === "failure") {
+      throw new OperationalError("review unavailable: provider or model output failed; see retained review diagnostics");
+    }
     let publicationReceipt: PublicationReceipt | undefined;
     try {
       publicationReceipt = await readPublicationReceipt(publicationReceiptPath);
@@ -1282,84 +1886,95 @@ export async function runReviewJob(
         throw error;
       }
     }
-    const hasOperationalFinding = ingested.envelope.findings.some(
-      (finding) =>
-        finding.path === ".postil/operational" ||
-        finding.path === ".postil/provider",
+    const staged = await stageReviewCompletionCandidate(
+      db,
+      {
+        reviewId,
+        reviewJobId: timing.lease?.id,
+        envelope: ingested.envelope,
+        configFiles,
+        configProvenance,
+        silent: ingested.silent,
+        gateFailing: ingested.gateFailing,
+        publicationReceipt,
+      },
+      installation.orgId,
     );
-    const receiptUsage = (
-      ingested.modelUsage ?? [
-        {
-          model: ingested.modelUsed,
-          promptTokens: ingested.promptTokens,
-          completionTokens: ingested.completionTokens,
-        },
-      ]
-    ).map((entry) => ({
-      orgId: installation.orgId,
-      repositoryId: repository.id,
-      promptTokens: entry.promptTokens,
-      completionTokens: entry.completionTokens,
-      modelUsed: entry.model,
-      // A legacy aggregate is priced only when modelUsed names one known
-      // catalog model. Chains/consensus remain unpriced and consume the
-      // full reservation rather than undercharging a fallback.
-      costMicros: calculateUsageCostMicrosForModel(
-        entry.model,
-        entry.promptTokens,
-        entry.completionTokens,
-      ),
-      billingScope: !llm.byok
-        ? ("private_hosted" as const)
-        : ("analytics" as const),
-    }));
-    receiptUsageForRace = receiptUsage;
-    usageAccountingCompleteForRace = ingested.usageAccountingComplete;
-    if (!gateEnabled) {
-      await completeCheckRun(
+    if (!staged.staged) {
+      throw new ReviewPublicationReconciliationError(
+        "review completion lost its terminal-state race",
+      );
+    }
+    completionStaged = true;
+    await activeLargeReviewProxy.discardCompletedRun();
+    reviewLog.line("review result and publication receipt staged durably");
+    if (snapshotChanged) {
+      // The CLI refused to complete a check-run for a pull request snapshot
+      // that has already moved on. A newer push means a fresher review
+      // already covers the new head, so this run is stale in exactly the
+      // sense supersession assigns, not a publication failure to reconcile.
+      if (hostedUsageReservationId) {
+        await reconcileHostedReviewSpendFromReceipt(db, {
+          reservationId: hostedUsageReservationId,
+          repositoryId: repository.id,
+          reviewId,
+          triggerSource: reviewValues.triggerSource,
+          usage: receiptUsage,
+          usageAccountingComplete: ingested.usageAccountingComplete,
+        });
+      }
+      await db
+        .update(schema.reviews)
+        .set({ status: "stale", finishedAt: new Date() })
+        .where(
+          and(eq(schema.reviews.id, reviewId), eq(schema.reviews.status, "running")),
+        );
+      await neutralizeSupersededCheckRuns(
         token,
         payload.repoFullName,
-        gateCheckRunId,
-        "neutral",
-        "Postil gate is advisory",
-        "Merge blocking is disabled. Review findings remain advisory.",
-        reviewSignal,
+        advisoryCheckRunId ?? null,
+        gateCheckRunId ?? null,
+        "the pull request snapshot changed before this review could publish",
+        detailsUrl,
       );
-      reviewLog.line("forge gate check-run set to advisory");
+      reviewLog.line(
+        "review marked stale: CLI declined to publish for a superseded pull request snapshot",
+      );
+      return;
+    }
+    const workerInstanceId = timing.lease?.lockedBy.match(/^(.+)#\d+$/)?.[1];
+    if (observabilityProcessGroup === "worker" && workerInstanceId && timing.lease) {
+      const rehearsalNonce = await consumePrivateWorkerRehearsalAfterStaging(
+        getPool(),
+        {
+          reviewId,
+          reviewJobId: timing.lease.id,
+          repoFullName: payload.repoFullName,
+          prNumber: payload.prNumber,
+          headSha: payload.headSha,
+          workerInstanceId,
+        },
+      );
+      if (rehearsalNonce) {
+        reviewLog.line("private worker interruption rehearsal consumed");
+        throw new WorkerInterruptionRehearsalError(rehearsalNonce);
+      }
     }
     try {
-      await Promise.all([
-        verifyCompletedCheckRun(
-          token,
-          payload.repoFullName,
-          {
-            id: advisoryCheckRunId,
-            name: ADVISORY_CHECK_NAME,
-            externalId: advisoryCheckExternalId,
-            headSha: payload.headSha,
-            conclusion: hasOperationalFinding ? "neutral" : "success",
-            requireOutput: true,
-          },
-          signal,
-        ),
-        verifyCompletedCheckRun(
-          token,
-          payload.repoFullName,
-          {
-            id: gateCheckRunId,
-            name: GATE_CHECK_NAME,
-            externalId: gateCheckExternalId,
-            headSha: payload.headSha,
-            conclusion: gateEnabled
-              ? ingested.gateFailing
-                ? "failure"
-                : "success"
-              : "neutral",
-            requireOutput: true,
-          },
-          signal,
-        ),
-      ]);
+      await verifyCompletedCheckRun(
+        token,
+        payload.repoFullName,
+        {
+          id: advisoryCheckRunId,
+          name: ADVISORY_CHECK_NAME,
+          externalId: advisoryCheckExternalId,
+          headSha: payload.headSha,
+          conclusion: advisoryConclusion,
+          requireOutput: true,
+          detailsUrl,
+        },
+        result.interrupted ? undefined : signal,
+      );
     } catch (error) {
       if (error instanceof CheckRunPublicationError) {
         throw error;
@@ -1369,28 +1984,56 @@ export async function runReviewJob(
         { cause: error },
       );
     }
-    reviewLog.line("forge check-runs verified completed by the CLI");
+    reviewLog.line("forge advisory check-run verified completed by the CLI");
 
     // Guard on status so a completion racing a superseding push or watchdog
     // cannot flap the row back to completed or attribute usage to a run that
-    // no longer owns the result. The CLI owns the success-path check-runs.
-    const completion = await persistReviewCompletionWithGateMode(db, {
-      reviewId,
-      envelope: ingested.envelope,
-      configFiles,
-      configProvenance,
-      silent: ingested.silent,
-      gateFailing: ingested.gateFailing,
-      usage: receiptUsage,
-      hostedUsageReservationId,
-      usageAccountingComplete: ingested.usageAccountingComplete,
-      publicationReceipt,
-    }, installation.orgId);
+    // no longer owns the result. The worker publishes the gate only after
+    // this durable terminal transition succeeds.
+    const completion = await finalizeStagedReviewCompletionWithGateMode(
+      db,
+      {
+        reviewId,
+        usage: receiptUsage,
+        hostedUsageReservationId,
+        usageAccountingComplete: ingested.usageAccountingComplete,
+        queueGateStateSync: false,
+      },
+      installation.orgId,
+    );
     const completed = completion.completed;
     if (completed) {
+      const reconciliationStartedAt = new Date();
+      try {
+        const observationCount = await reconcileReviewPublicationLifecycle({
+          pool: getPool(),
+          token,
+          reviewId,
+          reviewPublicId: publicId,
+          repositoryId: repository.id,
+          repoFullName: payload.repoFullName,
+          prNumber: payload.prNumber,
+          signal,
+        });
+        if (observationCount > 0) {
+          reviewLog.line(
+            `publication lifecycle reconciled (${observationCount} GitHub threads)`,
+          );
+        }
+      } catch (error) {
+        // Required-conversation rules make terminal Postil thread state part
+        // of publishing the verdict. Keep the merge gate pending here; the
+        // runner retries this staged, already-accounted review through
+        // resumeStagedReviewCompletion without rerunning inference.
+        throw new ReviewPublicationReconciliationError(
+          `publication lifecycle reconciliation deferred: ${redactSecrets(error)}`,
+          reconciliationStartedAt,
+        );
+      }
       void import("@/worker/runner").then(({ triggerQueueDrain }) =>
         triggerQueueDrain("gate-state-sync"),
       );
+      reviewLog.line("durable gate synchronization queued from stored review truth");
     }
 
     if (!completed) {
@@ -1421,6 +2064,7 @@ export async function runReviewJob(
           advisoryCheckRunId ?? null,
           gateCheckRunId ?? null,
           "superseded by a newer review",
+          detailsUrl,
         );
         reviewLog.line(
           "forge check-runs restored to neutral after supersession",
@@ -1429,33 +2073,6 @@ export async function runReviewJob(
       console.warn(
         `review ${reviewId} completed after it was already superseded or failed`,
       );
-    } else {
-      try {
-        const commentIds = await getPullRequestPublicationCommentIds(
-          db,
-          repository.id,
-          payload.prNumber,
-        );
-        const observations = await observeGitHubReviewThreads(
-          token,
-          payload.repoFullName,
-          payload.prNumber,
-          commentIds,
-          signal,
-        );
-        await applyPublicationThreadObservations(db, observations);
-        if (observations.length > 0) {
-          reviewLog.line(
-            `publication lifecycle reconciled (${observations.length} GitHub threads)`,
-          );
-        }
-      } catch (error) {
-        // A transient GitHub read does not invalidate the immutable receipt.
-        console.warn(
-          `review ${reviewId} publication lifecycle observation deferred: ${redactSecrets(error)}`,
-        );
-        reviewLog.line("publication lifecycle observation deferred");
-      }
     }
   } catch (err) {
     if (err instanceof CheckRunPublicationError && receiptUsageForRace) {
@@ -1483,6 +2100,7 @@ export async function runReviewJob(
           advisoryCheckRunId ?? null,
           gateCheckRunId ?? null,
           "superseded by a newer review",
+          detailsUrl,
         );
         reviewLog.line(
           "forge check-runs restored to neutral after supersession",
@@ -1493,47 +2111,113 @@ export async function runReviewJob(
         return;
       }
     }
-    if (err instanceof WorkerShutdownError && !publicationStarted) {
-      reviewLog.line(err.message);
-      await db
-        .update(schema.reviews)
-        .set({ status: "stale", finishedAt: new Date() })
-        .where(
-          and(
-            eq(schema.reviews.id, reviewId),
-            eq(schema.reviews.status, "running"),
-          ),
-        );
-      await releaseHostedReviewSpend(db, hostedUsageReservationId).catch(
-        (releaseError) => {
-          console.error(
-            `failed to release hosted usage reservation: ${redactSecrets(releaseError)}`,
-          );
-        },
-      );
-      throw err;
+    if (completionStaged) {
+      if (err instanceof WorkerInterruptionRehearsalError) throw err;
+      const message = err instanceof WorkerShutdownError
+        ? "worker stopped after the review result was staged"
+        : `publication verification deferred: ${redactSecrets(err, sensitiveValues)}`;
+      reviewLog.line(message);
+      if (err instanceof WorkerShutdownError) throw err;
+      if (err instanceof ReviewPublicationReconciliationError) throw err;
+      throw new ReviewPublicationReconciliationError(message);
     }
-    const interruptedAfterPublication = err instanceof WorkerShutdownError;
+    const reconcileInterruptedSpend = async (): Promise<void> => {
+      if (receiptUsageForRace) {
+        await settleFailedHostedReviewAttempt(db, {
+          reservationId: hostedUsageReservationId,
+          repositoryId: repository.id,
+          reviewId,
+          triggerSource: reviewValues.triggerSource,
+          usage: receiptUsageForRace,
+          usageAccountingComplete: usageAccountingCompleteForRace,
+        }, largeReviewProxy);
+        return;
+      }
+      if (hostedUsageReservationId && cliStarted) {
+        const reservationId = hostedUsageReservationId;
+        const billingOutcome = largeReviewProxy?.billingOutcome() ?? "unused";
+        const reconcile = billingOutcome === "resumable"
+          ? Promise.resolve()
+          : billingOutcome === "ambiguous"
+            ? largeReviewProxy!.boundRunKey().then((largeReviewRunKey) => {
+                if (!largeReviewRunKey) {
+                  throw new Error("ambiguous provider contact lacks a durable run");
+                }
+                return reconcileConservativeHostedReviewSpend(db, {
+                  reservationId,
+                  repositoryId: repository.id,
+                  reviewId,
+                  triggerSource: reviewValues.triggerSource,
+                  largeReviewRunKey,
+                });
+              })
+            : releaseHostedReviewSpend(db, reservationId);
+        await reconcile.catch((reconcileError) => {
+          console.error(
+            `failed to reconcile hosted review usage: ${redactSecrets(reconcileError)}`,
+          );
+          if (billingOutcome === "ambiguous") {
+            throw new PermanentJobError(
+              "ambiguous provider usage could not be settled safely",
+            );
+          }
+        });
+      } else {
+        await releaseHostedReviewSpend(db, hostedUsageReservationId).catch(
+          (releaseError) => {
+            console.error(
+              `failed to release unused hosted usage reservation: ${redactSecrets(releaseError)}`,
+            );
+          },
+        );
+      }
+    };
+    if (err instanceof WorkerShutdownError) {
+      // Publication has begun (check-runs exist on the forge), but an
+      // instance replacement is not a review failure: the requeued job runs
+      // a fresh attempt whose check-runs supersede these, so the gate stays
+      // pending instead of failing closed. The runner requeues this claim
+      // without consuming a retry attempt. Spend settles first: ambiguous
+      // provider usage that cannot be settled safely must fail closed below
+      // instead of silently requeueing unaccounted spend.
+      const spendError = await reconcileInterruptedSpend()
+        .then(() => null)
+        .catch((reconcileError: unknown) => reconcileError);
+      if (!spendError) {
+        reviewLog.line(
+          "review interrupted by worker shutdown after publication began; a fresh attempt will supersede it",
+        );
+        await db
+          .update(schema.reviews)
+          .set({
+            status: "stale",
+            errorMessage: "interrupted by an instance replacement; requeued",
+            finishedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.reviews.id, reviewId),
+              eq(schema.reviews.status, "running"),
+            ),
+          );
+        throw err;
+      }
+      reviewLog.line(
+        "interrupted review spend could not be settled; failing closed",
+      );
+    }
     const publicationIncomplete = err instanceof CheckRunPublicationError;
-    const message = interruptedAfterPublication
-      ? "review interrupted after GitHub publication began"
-      : redactSecrets(err, sensitiveValues);
+    const coverageCapacity = err instanceof ReviewCoverageCapacityError
+      ? { unreviewedHunks: err.unreviewedHunks }
+      : undefined;
+    const message = redactSecrets(err, sensitiveValues);
     reviewLog.line(`review failed: ${message}`);
     const failedRows = await db.transaction(async (tx) => {
-      const rows = await tx
-        .update(schema.reviews)
-        .set({
-          status: "failed",
-          errorMessage: redactAndTruncate(message, 2000, sensitiveValues),
-          finishedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(schema.reviews.id, reviewId),
-            eq(schema.reviews.status, "running"),
-          ),
-        )
-        .returning({ id: schema.reviews.id });
+      const rows = await failHostedReviewAttempt(tx, {
+        reviewId,
+        errorMessage: redactAndTruncate(message, 2000, sensitiveValues),
+        envelope: failedAttemptEnvelope,
+      });
       if (rows.length === 0) return rows;
       await tx.insert(schema.jobs).values({
         kind: "check-run-cleanup",
@@ -1551,30 +2235,28 @@ export async function runReviewJob(
           detailsUrl,
           intent: "fail",
           publicationIncomplete,
+          ...(coverageCapacity ? { coverageCapacity } : {}),
         },
         maxAttempts: 5,
       });
       return rows;
     });
-    if (hostedUsageReservationId && cliStarted) {
-      await reconcileConservativeHostedReviewSpend(db, {
-        reservationId: hostedUsageReservationId,
-        repositoryId: repository.id,
-        reviewId,
-        triggerSource: reviewValues.triggerSource,
-      }).catch((reconcileError) => {
-        console.error(
-          `failed to conservatively reconcile hosted review usage: ${redactSecrets(reconcileError)}`,
+    await reconcileInterruptedSpend();
+    if (failedRows.length === 0) {
+      const terminal = (await db.select({ status: schema.reviews.status })
+        .from(schema.reviews).where(eq(schema.reviews.id, reviewId)).limit(1))[0];
+      if (terminal?.status === "stale") {
+        await neutralizeSupersededCheckRuns(
+          token,
+          payload.repoFullName,
+          advisoryCheckRunId ?? null,
+          gateCheckRunId ?? null,
+          "superseded by a newer review",
+          detailsUrl,
         );
-      });
-    } else {
-      await releaseHostedReviewSpend(db, hostedUsageReservationId).catch(
-        (releaseError) => {
-          console.error(
-            `failed to release unused hosted usage reservation: ${redactSecrets(releaseError)}`,
-          );
-        },
-      );
+        reviewLog.line("forge check-runs restored to neutral after supersession");
+        return;
+      }
     }
     // Without a token there are no check-runs to complete (creation is the
     // first tokened call); with one, fail them closed - unless the watchdog
@@ -1591,6 +2273,7 @@ export async function runReviewJob(
         detailsUrl,
         expectedFailureCheckRuns(publicationIncomplete),
         gateEnabled,
+        coverageCapacity,
       );
       reviewLog.line("forge check-runs updated for review failure");
     }
@@ -1603,9 +2286,10 @@ export async function runReviewJob(
     ) {
       return;
     }
-    throw interruptedAfterPublication ? new OperationalError(message) : err;
+    throw err;
   } finally {
     if (leasePoll) clearInterval(leasePoll);
+    largeReviewProxy?.close();
     if (baselinePath)
       await rm(baselinePath, { force: true }).catch(() => undefined);
     if (workDir)
@@ -1626,6 +2310,7 @@ interface SupersedeActiveReviewsInput {
   token?: string;
   githubInstallationId?: number;
   message?: string;
+  orgSlug?: string | null;
 }
 
 /** Mark active reviews stale and neutralize every recorded forge check-run. */
@@ -1636,6 +2321,7 @@ export async function supersedeActiveReviews(
   const active = await db
     .select({
       id: schema.reviews.id,
+      publicId: schema.reviews.publicId,
       advisoryCheckRunId: schema.reviews.advisoryCheckRunId,
       gateCheckRunId: schema.reviews.gateCheckRunId,
     })
@@ -1693,6 +2379,7 @@ export async function supersedeActiveReviews(
         review.advisoryCheckRunId,
         review.gateCheckRunId,
         message,
+        reviewDetailsUrl(review.publicId, input.orgSlug),
       );
     }
   }
@@ -1705,6 +2392,7 @@ async function neutralizeSupersededCheckRuns(
   advisoryCheckRunId: number | null,
   gateCheckRunId: number | null,
   message: string,
+  detailsUrl?: string,
 ): Promise<void> {
   for (const checkRunId of [gateCheckRunId, advisoryCheckRunId]) {
     if (checkRunId == null) continue;
@@ -1715,6 +2403,8 @@ async function neutralizeSupersededCheckRuns(
       "neutral",
       "Review superseded",
       message,
+      undefined,
+      detailsUrl,
     ).catch((err) =>
       console.error(
         `failed to complete superseded check-run ${checkRunId}: ${redactSecrets(err, [token])}`,
@@ -1729,6 +2419,7 @@ export async function completeHostedInferenceDisabledCheckRuns(
   advisoryCheckRunId: number | undefined,
   gateCheckRunId: number | undefined,
   throwOnError = false,
+  detailsUrl?: string,
 ): Promise<boolean> {
   const summary =
     "Postil did not run a review for this commit. No review comment or verdict was published.";
@@ -1745,6 +2436,8 @@ export async function completeHostedInferenceDisabledCheckRuns(
       "neutral",
       "Review unavailable",
       summary,
+      undefined,
+      detailsUrl,
     ).catch((error) => {
       errors.push(error);
       console.error(
@@ -1763,7 +2456,7 @@ export async function completeHostedInferenceDisabledCheckRuns(
 
 /**
  * Complete both check-runs after an operational failure. Enforced gates fail
- * closed; advisory gates and the review check remain neutral.
+ * closed; advisory gates stand aside while the review check fails truthfully.
  */
 export async function failCheckRuns(
   token: string,
@@ -1776,9 +2469,14 @@ export async function failCheckRuns(
   detailsUrl?: string,
   expectedChecks?: ExpectedFailureCheckRuns,
   gateEnabled = true,
+  coverageCapacity?: CheckRunCleanupJobPayload["coverageCapacity"],
 ): Promise<void> {
   const details = detailsUrl ? `\n\n[Review details](${detailsUrl})` : "";
   const publicationIncomplete = expectedChecks?.publicationIncomplete === true;
+  if (coverageCapacity !== undefined &&
+      (!validCoverageCapacity(coverageCapacity) || publicationIncomplete)) {
+    throw new PermanentJobError("check-run cleanup job payload is malformed");
+  }
   if (
     publicationIncomplete &&
     ((gateCheckRunId != null && !expectedChecks?.gate) ||
@@ -1788,19 +2486,20 @@ export async function failCheckRuns(
       "publication cleanup requires the exact GitHub check-run identities",
     );
   }
-  const title = gateEnabled
-    ? publicationIncomplete
-      ? "Review publication incomplete"
-      : "Review did not complete"
-    : "Postil gate is advisory";
+  const reviewTitle = publicationIncomplete
+    ? "Review publication incomplete"
+    : coverageCapacity ? "Review coverage incomplete" : "Review did not complete";
   const summary = publicationIncomplete
     ? `Postil completed the review, but GitHub did not receive the complete result. This run is not a published review verdict.${details}`
-    : `Postil could not complete this review, so no review verdict exists.${details}`;
+    : coverageCapacity
+      ? `Postil left ${coverageCapacity.unreviewedHunks} source ${coverageCapacity.unreviewedHunks === 1 ? "hunk" : "hunks"} unreviewed within the review limit. Partial findings are retained, but this is not a complete review. Reduce the size of the change to fit the review limit.${details}`
+      : `Postil could not complete this review, so no review verdict exists.${details}`;
   const errors: unknown[] = [];
   const complete = async (
     checkRunId: number,
     expected: ExpectedCheckRunIdentity | undefined,
     conclusion: "failure" | "neutral",
+    title: string,
     checkSummary: string,
   ): Promise<void> => {
     if (!expected) {
@@ -1812,6 +2511,7 @@ export async function failCheckRuns(
         title,
         checkSummary,
         signal,
+        detailsUrl,
       );
       return;
     }
@@ -1833,12 +2533,15 @@ export async function failCheckRuns(
     const gateSummary = gateEnabled
       ? publicationIncomplete
         ? `${summary}\n\nThe merge check remains blocked because the reviewed result was not fully published. Re-request the check.`
-        : `${summary}\n\nThe merge check remains blocked because an unreviewed head is not a passing head. Push again or re-request the check.`
+        : coverageCapacity
+          ? `${summary}\n\nThe merge check remains blocked because review coverage is incomplete.`
+          : `${summary}\n\nThe merge check remains blocked because an unreviewed head is not a passing head. Push again or re-request the check.`
       : `${summary}\n\nMerge blocking is disabled for this organization.`;
     await complete(
       gateCheckRunId,
       expectedChecks?.gate,
       gateEnabled ? "failure" : "neutral",
+      gateEnabled ? reviewTitle : "Postil gate is advisory",
       gateSummary,
     ).catch((error) => {
       errors.push(error);
@@ -1851,7 +2554,8 @@ export async function failCheckRuns(
     await complete(
       advisoryCheckRunId,
       expectedChecks?.advisory,
-      "neutral",
+      "failure",
+      reviewTitle,
       summary,
     ).catch((error) => {
       errors.push(error);
@@ -1897,6 +2601,7 @@ export async function runCheckRunCleanupJob(
           advisoryCheckRunId ?? undefined,
           gateCheckRunId ?? undefined,
           true,
+          payload.detailsUrl,
         );
         return;
       }
@@ -1910,6 +2615,7 @@ export async function runCheckRunCleanupJob(
                 name: ADVISORY_CHECK_NAME,
                 externalId: payload.advisoryCheckExternalId,
                 headSha: payload.headSha,
+                detailsUrl: payload.detailsUrl,
               },
             }
           : {}),
@@ -1922,6 +2628,7 @@ export async function runCheckRunCleanupJob(
                 name: GATE_CHECK_NAME,
                 externalId: payload.gateCheckExternalId,
                 headSha: payload.headSha,
+                detailsUrl: payload.detailsUrl,
               },
             }
           : {}),
@@ -1938,6 +2645,7 @@ export async function runCheckRunCleanupJob(
         payload.detailsUrl,
         expectedChecks,
         gateEnabled,
+        payload.coverageCapacity,
       );
     };
 
@@ -1966,7 +2674,9 @@ export async function runCheckRunCleanupJob(
         );
         if (reconciledAdvisoryCheckRunId === null) {
           errors.push(
-            new Error("ambiguous advisory check-run is not visible yet"),
+            new Error(
+              `ambiguous advisory check-run ${payload.advisoryCheckExternalId} is not visible on GitHub`,
+            ),
           );
         }
       } catch (error) {
@@ -1989,7 +2699,11 @@ export async function runCheckRunCleanupJob(
           controller.signal,
         );
         if (reconciledGateCheckRunId === null) {
-          errors.push(new Error("ambiguous gate check-run is not visible yet"));
+          errors.push(
+            new Error(
+              `ambiguous gate check-run ${payload.gateCheckExternalId} is not visible on GitHub`,
+            ),
+          );
         }
       } catch (error) {
         errors.push(error);
@@ -2002,11 +2716,37 @@ export async function runCheckRunCleanupJob(
       errors.push(error);
     });
     if (errors.length > 0) {
-      throw new AggregateError(errors, "check-run cleanup remains incomplete");
+      const details = checkRunCleanupErrorDetails(errors, token);
+      throw new AggregateError(
+        errors,
+        `check-run cleanup remains incomplete: ${details}`,
+      );
     }
   } finally {
     clearTimeout(timer);
   }
+}
+
+function checkRunCleanupErrorDetails(
+  errors: readonly unknown[],
+  token: string,
+): string {
+  const messages = new Set<string>();
+  const visit = (error: unknown): void => {
+    if (error instanceof AggregateError) {
+      for (const nested of error.errors) visit(nested);
+      return;
+    }
+    messages.add(redactSecrets(error, [token]));
+  };
+  for (const error of errors) visit(error);
+  return [...messages].filter(Boolean).join("; ") || "unknown GitHub failure";
+}
+
+function validCoverageCapacity(value: unknown): value is NonNullable<CheckRunCleanupJobPayload["coverageCapacity"]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const count = (value as { unreviewedHunks?: unknown }).unreviewedHunks;
+  return typeof count === "number" && Number.isInteger(count) && count > 0 && count <= 0xffff_ffff;
 }
 
 export function validateCheckRunCleanupPayload(
@@ -2023,6 +2763,9 @@ export function validateCheckRunCleanupPayload(
     !validId(payload.advisoryCheckRunId) ||
     !validId(payload.gateCheckRunId) ||
     typeof payload.message !== "string" ||
+    (payload.coverageCapacity !== undefined &&
+      (!validCoverageCapacity(payload.coverageCapacity) ||
+        payload.intent === "neutralize" || payload.publicationIncomplete === true)) ||
     (payload.intent !== undefined &&
       payload.intent !== "fail" &&
       payload.intent !== "neutralize")

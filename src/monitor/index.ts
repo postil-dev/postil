@@ -10,6 +10,7 @@ import {
 import {
   acquirePrivateMonitorLease,
   claimPrivateMonitoringNotifications,
+  deliverExternalMonitorHeartbeat,
   deliverPrivateMonitoringNotification,
   failPrivateMonitoringPass,
   finishPrivateMonitoringPass,
@@ -24,6 +25,13 @@ import {
   type PrivateMonitoringPass,
   type MonitorPassFailureState,
 } from "@/lib/private-monitoring";
+import {
+  configuredPrivateWorkerRehearsalSandbox,
+  reconcilePrivateWorkerRehearsals,
+} from "@/lib/private-worker-rehearsal";
+import {
+  runOpenRouterCapMonitoringChecks,
+} from "@/lib/openrouter-cap-monitoring";
 import { redactSecrets } from "@/lib/redact";
 import {
   loadMonitorAlertState,
@@ -51,6 +59,7 @@ let monitorFailureState: MonitorPassFailureState = {
 
 async function main(): Promise<void> {
   validateEnv("monitor");
+  configuredPrivateWorkerRehearsalSandbox();
   const alertStatePath = required("POSTIL_MONITOR_ALERT_STATE_PATH");
   const loadedAlertState = await loadMonitorAlertState(alertStatePath);
   monitorFailureState = loadedAlertState.state;
@@ -70,6 +79,16 @@ async function main(): Promise<void> {
     Math.ceil((workerHeartbeatIntervalMs * 3) / 1_000),
   );
   const publicOrigin = required("POSTIL_PUBLIC_URL");
+  const heartbeatUrl = optionalEnv("POSTIL_MONITOR_HEARTBEAT_URL");
+  const openRouterManagementKey = optionalEnv("OPENROUTER_MANAGEMENT_API_KEY");
+  const openRouterReviewOutageThresholdUsd = optionalEnv(
+    "POSTIL_OPENROUTER_REVIEW_OUTAGE_THRESHOLD_USD",
+  );
+  const openRouterKeyNames = {
+    development: optionalEnv("POSTIL_OPENROUTER_DEVELOPMENT_KEY_NAME"),
+    production: optionalEnv("POSTIL_OPENROUTER_PRODUCTION_KEY_NAME"),
+    emergency: optionalEnv("POSTIL_OPENROUTER_EMERGENCY_KEY_NAME"),
+  };
   const recipient = normalizeVerificationEmail(
     required("POSTIL_OPERATOR_ALERT_EMAIL"),
     "POSTIL_OPERATOR_ALERT_EMAIL must be a valid email address.",
@@ -90,6 +109,18 @@ async function main(): Promise<void> {
         continue;
       }
       await recordServiceHeartbeat(pool, "monitor", owner, startedAt);
+      const rehearsal = await reconcilePrivateWorkerRehearsals(pool, startedAt);
+      if (
+        rehearsal.replacementsVerified > 0 ||
+        rehearsal.jobsRequeued > 0 ||
+        rehearsal.rehearsalsCompleted > 0 ||
+        rehearsal.rehearsalsExpired > 0 ||
+        rehearsal.rehearsalsFailed > 0
+      ) {
+        console.log(
+          `[monitor] private rehearsal replacement=${rehearsal.replacementsVerified} requeued=${rehearsal.jobsRequeued} completed=${rehearsal.rehearsalsCompleted} expired=${rehearsal.rehearsalsExpired} failed=${rehearsal.rehearsalsFailed}`,
+        );
+      }
       pass = await startPrivateMonitoringPass(
         pool,
         owner,
@@ -101,18 +132,33 @@ async function main(): Promise<void> {
         continue;
       }
 
-      const [publicChecks, databaseChecks] = await Promise.all([
+      const [publicChecks, databaseChecks, openRouterChecks] = await Promise.all([
         runPublicMonitoringChecks(publicOrigin),
         runDatabaseMonitoringChecks(pool, {
           workerHeartbeatMaxAgeSeconds,
+          externalHeartbeatConfigured: Boolean(heartbeatUrl),
+        }),
+        runOpenRouterCapMonitoringChecks({
+          managementKey: openRouterManagementKey,
+          keyNames: openRouterKeyNames,
+          reviewOutageThresholdUsd: openRouterReviewOutageThresholdUsd,
         }),
       ]);
-      await finishPrivateMonitoringPass(
-        pool,
-        pass,
-        [...publicChecks, ...databaseChecks],
-        new Date(),
-      );
+      const checks = [...publicChecks, ...databaseChecks, ...openRouterChecks];
+      await finishPrivateMonitoringPass(pool, pass, checks, new Date());
+      // Failure evidence goes to the process log as well as the database so
+      // platform log capture retains it independently of incident state.
+      for (const check of checks) {
+        if (!check.healthy) {
+          console.error(
+            `[monitor] check ${check.key} unhealthy (${check.severity}): ${check.detail}`,
+          );
+        } else if ((check.attemptFailures?.length ?? 0) > 0) {
+          console.warn(
+            `[monitor] check ${check.key} recovered on attempt ${check.attempts}: ${check.attemptFailures?.[0]}`,
+          );
+        }
+      }
       await recordServiceHeartbeat(pool, "monitor", owner, new Date());
       monitorFailureState = recordMonitorPassSuccess(monitorFailureState);
 
@@ -138,8 +184,23 @@ async function main(): Promise<void> {
         }
       }
       console.log(
-        `[monitor] pass ${pass.runId} completed with ${publicChecks.length + databaseChecks.length} checks and ${notifications.length} notification claim(s)`,
+        `[monitor] pass ${pass.runId} completed with ${publicChecks.length + databaseChecks.length + openRouterChecks.length} checks and ${notifications.length} notification claim(s)`,
       );
+      try {
+        await deliverExternalMonitorHeartbeat(pool, {
+          url: heartbeatUrl,
+          instanceId: owner,
+        });
+      } catch (error) {
+        reportOperationalFailure(
+          "monitor",
+          "monitor_heartbeat_delivery_failed",
+          error,
+        );
+        console.error(
+          `[monitor] heartbeat delivery failed: ${redactSecrets(error)}`,
+        );
+      }
     } catch (error) {
       const failure = recordMonitorPassFailure(
         monitorFailureState,
@@ -166,6 +227,8 @@ async function main(): Promise<void> {
           recipient,
           publicOrigin,
           bucket: monitorFailureState.bucket,
+          failureCount: monitorFailureState.failuresInBucket,
+          observedAt: startedAt,
         })
           .then(async () => {
             const sentState = markMonitorPassAlertSent(monitorFailureState);

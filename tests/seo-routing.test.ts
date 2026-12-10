@@ -73,6 +73,19 @@ describe("crawler routing", () => {
     expect(response.headers.get("x-robots-tag")).toBe("noindex, nofollow");
   });
 
+  test("preserves a protected query in the post-login return target", async () => {
+    const response = await middleware(
+      request(
+        "https://postil.dev/orgs/example-org/runs/11111111-2222-4333-8444-555555555555?tab=findings",
+      ),
+      event,
+    );
+
+    expect(response.headers.get("location")).toBe(
+      "https://postil.dev/login?next=%2Forgs%2Fexample-org%2Fruns%2F11111111-2222-4333-8444-555555555555%3Ftab%3Dfindings",
+    );
+  });
+
   test("login redirect targets the public origin, not the proxy-internal one", async () => {
     const previousPublicUrl = process.env.POSTIL_PUBLIC_URL;
     process.env.POSTIL_PUBLIC_URL = "https://postil.dev";

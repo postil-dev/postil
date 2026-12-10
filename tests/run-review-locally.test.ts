@@ -1,9 +1,27 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { Client } from "pg";
 
-import { pullFilesFromDiff } from "../scripts/run-review-locally";
+import release from "@/data/public-cli-release.json";
+import {
+  disposableDatabaseCleanupPlan,
+  disposablePostgresRunArgs,
+  downloadHostedPostilExecutable,
+  paginateLocalPullFiles,
+  pullFilesFromDiff,
+} from "../scripts/run-review-locally";
 
 import "./quiet-console";
 
@@ -43,9 +61,134 @@ deleted file mode 100644
   ]);
 });
 
+test("paginates the local GitHub file manifest at the requested page size", () => {
+  const pullFiles = Array.from({ length: 205 }, (_, index) => ({
+    filename: `file-${index}.ts`,
+    status: "modified" as const,
+    changes: 1,
+  }));
+
+  expect(paginateLocalPullFiles(pullFiles, "100", "1")).toHaveLength(100);
+  expect(paginateLocalPullFiles(pullFiles, "100", "2")).toHaveLength(100);
+  expect(paginateLocalPullFiles(pullFiles, "100", "3")).toEqual(
+    pullFiles.slice(200),
+  );
+  expect(paginateLocalPullFiles(pullFiles, "100", "4")).toEqual([]);
+  expect(paginateLocalPullFiles(pullFiles, null, null)).toEqual(
+    pullFiles.slice(0, 30),
+  );
+  expect(paginateLocalPullFiles(pullFiles, "500", "1")).toEqual(
+    pullFiles.slice(0, 100),
+  );
+  expect(paginateLocalPullFiles(pullFiles, "invalid", "invalid")).toEqual(
+    pullFiles.slice(0, 30),
+  );
+});
+
+test("retains a self-started Postgres container with its database", () => {
+  const retainedArgs = disposablePostgresRunArgs("postil-retained", 55432, true);
+  expect(retainedArgs).not.toContain("--rm");
+  expect(retainedArgs).toContain("dev.postil.local-review-retained=true");
+  expect(disposableDatabaseCleanupPlan(true, true)).toEqual({
+    dropDatabase: false,
+    stopContainer: false,
+    retainContainer: true,
+  });
+});
+
+test("removes a disposable database and self-started container by default", () => {
+  const disposableArgs = disposablePostgresRunArgs(
+    "postil-disposable",
+    55432,
+    false,
+  );
+  expect(disposableArgs).toContain("--rm");
+  expect(disposableArgs).not.toContain("dev.postil.local-review-retained=true");
+  expect(disposableDatabaseCleanupPlan(false, true)).toEqual({
+    dropDatabase: true,
+    stopContainer: true,
+    retainContainer: false,
+  });
+});
+
+test("retains only the database when Postgres is externally managed", () => {
+  expect(disposableDatabaseCleanupPlan(true, false)).toEqual({
+    dropDatabase: false,
+    stopContainer: false,
+    retainContainer: false,
+  });
+});
+
+test("downloads, verifies, and cleans up the authoritative local-review CLI", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "postil-cli-download-test-"));
+  const payload = join(directory, "payload");
+  const downloads = join(directory, "downloads");
+  await mkdir(payload);
+  await mkdir(downloads);
+  await writeFile(
+    join(payload, "postil"),
+    `#!/bin/sh\nprintf 'postil ${release.hostedCliRelease.slice(1)}\\n'\n`,
+    { mode: 0o755 },
+  );
+  const archive = join(directory, "postil.tar.gz");
+  await run(["tar", "-czf", archive, "-C", payload, "postil"]);
+  const archiveBytes = await readFile(archive);
+  const checksum = createHash("sha256").update(archiveBytes).digest("hex");
+  let status = 200;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return status === 200
+        ? new Response(archiveBytes)
+        : new Response("unavailable", { status });
+    },
+  });
+  const url = `http://127.0.0.1:${server.port}/postil.tar.gz`;
+  try {
+    const downloaded = await downloadHostedPostilExecutable({
+      url,
+      expectedSha256: checksum,
+      temporaryRoot: downloads,
+      attempts: 1,
+    });
+    expect(await Bun.file(downloaded.executable).exists()).toBe(true);
+    await downloaded.cleanup();
+    expect(await readdir(downloads)).toEqual([]);
+
+    await expect(
+      downloadHostedPostilExecutable({
+        url,
+        expectedSha256: "0".repeat(64),
+        temporaryRoot: downloads,
+        attempts: 1,
+      }),
+    ).rejects.toThrow("checksum verification");
+    expect(await readdir(downloads)).toEqual([]);
+
+    status = 503;
+    await expect(
+      downloadHostedPostilExecutable({
+        url,
+        expectedSha256: checksum,
+        temporaryRoot: downloads,
+        attempts: 1,
+      }),
+    ).rejects.toThrow(`could not download the pinned hosted CLI`);
+    expect(await readdir(downloads)).toEqual([]);
+  } finally {
+    server.stop(true);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 const canRunHarness =
-  Boolean(process.env.POSTIL_TEST_DATABASE_URL) || (await commandSucceeds(["podman", "--version"]));
+  Boolean(process.env.POSTIL_TEST_DATABASE_URL) ||
+  (await commandSucceeds(["docker", "--version"])) ||
+  (await commandSucceeds(["podman", "--version"]));
 const describeHarness = canRunHarness ? describe : describe.skip;
+const testRetentionLifecycle =
+  process.env.POSTIL_RUN_RETENTION_E2E === "1" ? test : test.skip;
 
 describeHarness("scripts/run-review-locally.ts", () => {
   let dir: string;
@@ -83,6 +226,12 @@ console.log("fixture-key");
     expect(result.stdout).toContain("Gate: passed");
     expect(result.stdout).toContain("[local github] would create check-run");
     expect(result.stdout).toContain("[local github] would complete check-run");
+    expect(result.stdout).toMatch(
+      /postil\/gate head=[^\s]+ details=http:\/\/127\.0\.0\.1:\d+\/orgs\/local\/runs\/[0-9a-f-]+/,
+    );
+    expect(result.stdout).toMatch(
+      /#1001 success: Merge gate passed\n\s+details=http:\/\/127\.0\.0\.1:\d+\/orgs\/local\/runs\/[0-9a-f-]+/,
+    );
     expect(result.stdout).toContain("Review findings:\n  none");
     expect(result.stdout).not.toContain("https://api.github.com");
     const invocation = JSON.parse(await readFile(invocationMarker, "utf8"));
@@ -92,6 +241,7 @@ console.log("fixture-key");
         "--forge",
         "github",
         "--publish",
+        "--defer-gate-check",
         "--repo",
         "local/postil-local",
         "--pr",
@@ -110,18 +260,69 @@ console.log("fixture-key");
       legacyCredentialPresent: true,
       legacyCredential: "fixture-key",
       openRouterCredentialPresent: false,
-      apiBase: "https://openrouter.ai/api/v1",
+      apiBase: expect.stringMatching(
+        /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]{36}$/,
+      ),
       apiFormat: "openai-compatible",
       model: "z-ai/glm-5.2",
       cascade: "z-ai/glm-5.2",
-      scorer: undefined,
       scorerDisabled: "1",
       hostedMode: "0",
       expectedGithubRepoId: "990002",
       endpointAuthPresent: false,
       configApiBaseAllowed: false,
+      privateApiBaseAllowed: true,
+      planEndpoint: expect.stringMatching(
+        /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]{36}\/large-review-plan$/,
+      ),
+      planTokenPresent: true,
     });
   }, 120_000);
+
+  testRetentionLifecycle(
+    "keeps a self-started database and container reachable after harness exit",
+    async () => {
+      const repo = await createFixtureRepo("retained-database");
+      const result = await runLocalReview(repo, "0", 0, {
+        args: ["--keep-database"],
+        env: { POSTIL_TEST_DATABASE_URL: "" },
+      });
+      const databaseName = result.stdout.match(
+        /local review database retained: ([a-zA-Z0-9_]+)/,
+      )?.[1];
+      const retained = result.stdout.match(
+        /local review Postgres retained: runtime=(docker|podman) container=([a-zA-Z0-9_.-]+)/,
+      );
+      expect(databaseName).toBeTruthy();
+      expect(retained).toBeTruthy();
+      const runtime = retained?.[1];
+      const containerName = retained?.[2];
+      expect(
+        await runCapture([
+          runtime!,
+          "inspect",
+          "--format",
+          "{{.State.Running}}",
+          containerName!,
+        ]),
+      ).toBe("true");
+      expect(
+        await runCapture([
+          runtime!,
+          "exec",
+          containerName!,
+          "psql",
+          "-U",
+          "postgres",
+          "-d",
+          databaseName!,
+          "-tAc",
+          "SELECT count(*) FROM organizations WHERE slug = 'local'",
+        ]),
+      ).toBe("1");
+    },
+    120_000,
+  );
 
   test("accepts an explicit local-review model override", async () => {
     const repo = await createFixtureRepo("model-override");
@@ -135,17 +336,36 @@ console.log("fixture-key");
     expect(invocation.cascade).toBe("openai/gpt-5-mini");
   }, 120_000);
 
-  test("rejects a prerelease that can predate the hosted-mode contract", async () => {
-    const repo = await createFixtureRepo("prerelease-version");
-    const prereleasePostil = join(dir, "prerelease-postil");
-    await writeFile(prereleasePostil, "#!/bin/sh\nprintf 'postil 0.6.0-alpha.1\\n'\n", {
+  test("accepts the repository-approved local review fallback chain", async () => {
+    const repo = await createFixtureRepo("approved-model-cascade");
+
+    await runLocalReview(repo, "0", 0, {
+      env: {
+        REVIEW_MODEL_CASCADE: "z-ai/glm-5.2,openai/gpt-5.6-luna,moonshotai/kimi-k2.7-code",
+      },
+    });
+
+    const invocation = JSON.parse(await readFile(invocationMarker, "utf8"));
+    expect(invocation.model).toBe("z-ai/glm-5.2");
+    expect(invocation.cascade).toBe(
+      "openai/gpt-5.6-luna,moonshotai/kimi-k2.7-code",
+    );
+  }, 120_000);
+
+  test("rejects an installed CLI older than the hosted release", async () => {
+    const repo = await createFixtureRepo("stale-version");
+    const stalePostil = join(dir, "stale-postil");
+    await writeFile(stalePostil, "#!/bin/sh\nprintf 'postil 0.7.6\\n'\n", {
       mode: 0o755,
     });
 
     const result = await runLocalReview(repo, "0", 2, {
-      env: { POSTIL_BIN: prereleasePostil },
+      env: { POSTIL_BIN: stalePostil },
     });
-    expect(result.stderr).toContain("requires Postil v0.6.0 or newer");
+    expect(result.stderr).toContain(
+      `requires ${release.hostedCliRelease}`,
+    );
+    expect(result.stderr).toContain('reported "postil 0.7.6"');
   }, 120_000);
 
   test("loads only the local OpenRouter credential when no key is exported", async () => {
@@ -182,15 +402,20 @@ console.log("fixture-key");
       legacyCredentialPresent: true,
       legacyCredential: "fixture-key",
       openRouterCredentialPresent: false,
-      apiBase: "https://openrouter.ai/api/v1",
       apiFormat: "openai-compatible",
     });
+    expect(invocation.apiBase).toMatch(
+      /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]{36}$/,
+    );
   }, 120_000);
 
   test("ignores a PATH-shadowed Postil binary before any credential is loaded", async () => {
     const shadowDirectory = join(dir, "shadow-path");
     const shadowMarker = join(dir, "shadow-command-key");
+    const trustedHome = join(dir, "trusted-home");
     await mkdir(shadowDirectory, { recursive: true });
+    await mkdir(join(trustedHome, ".local", "bin"), { recursive: true });
+    await symlink(fakePostil, join(trustedHome, ".local", "bin", "postil"));
     await writeFile(
       join(shadowDirectory, "postil"),
       `#!/bin/sh\nprintf '%s' "\${MODEL_API_KEY:-missing}" >'${shadowMarker}'\nexit 99\n`,
@@ -207,6 +432,7 @@ console.log("fixture-key");
     const result = await runLocalReview(join(dir, "missing-repository"), "0", 2, {
       includePostilBin: false,
       env: {
+        HOME: trustedHome,
         OPENROUTER_API_KEY: "must-not-reach-shadow",
         PATH: `${shadowDirectory}:${process.env.PATH ?? ""}`,
       },
@@ -269,23 +495,33 @@ console.log("fixture-key");
     expect(result.stdout).toContain("Local fixture finding");
   }, 120_000);
 
-  test("preserves findings when the local advisory publication is neutral", async () => {
-    const repo = await createFixtureRepo("neutral-advisory");
+  test("preserves an operational finding when the local review check fails", async () => {
+    const repo = await createFixtureRepo("failed-review-check");
 
-    const result = await runLocalReview(repo, "0", 1, {
-      args: ["--require-clean"],
-      env: {
-        POSTIL_FAKE_FINDING: "1",
-        POSTIL_FAKE_ADVISORY_NEUTRAL: "1",
-      },
+    const result = await runLocalReview(repo, "0", 2, {
+      args: ["--require-clean", "--keep-database"],
+      env: { POSTIL_FAKE_ADVISORY_NEUTRAL: "1" },
     });
 
     expect(result.stdout).toContain(
-      "would complete check-run #1000 as neutral",
+      "would complete check-run #1000 as failure",
     );
-    expect(result.stdout).toContain("Review findings:");
-    expect(result.stdout).toContain("Local fixture finding");
-    expect(result.stdout).toContain("Gate: passed");
+    await expectRetainedOperationalFailure(result, ".postil/provider");
+  }, 120_000);
+
+  test("persists a model-output sentinel omitted from the GitHub receipt", async () => {
+    const repo = await createFixtureRepo("model-output-sentinel");
+
+    const result = await runLocalReview(repo, "1", 2, {
+      args: ["--require-clean", "--keep-database"],
+      env: {
+        POSTIL_FAKE_ADVISORY_NEUTRAL: "1",
+        POSTIL_FAKE_OPERATIONAL_PATH: ".postil/model-output",
+      },
+    });
+
+    expect(result.stdout).toContain("would complete check-run #1000 as failure");
+    await expectRetainedOperationalFailure(result, ".postil/model-output");
   }, 120_000);
 
   test("base mode uses the exact selected head and serves files from its tree", async () => {
@@ -308,6 +544,21 @@ console.log("fixture-key");
     expect(result.stdout).not.toContain("dirty-worktree");
   }, 120_000);
 
+  test("serves the explicit pull request title without changing the selected revision", async () => {
+    const repo = await createCommittedFixtureRepo("explicit-pr-title");
+    const base = await runCapture(["git", "rev-parse", "HEAD"], repo);
+    await writeFile(join(repo, "app.txt"), "selected-head\n");
+    await run(["git", "add", "app.txt"], repo);
+    const head = await commitIndex(repo, base);
+    const result = await runLocalReview(repo, "0", 0, {
+      args: ["--base", base, "--head", head, "--pr-title", "Preserve feedback mode during compatible releases"],
+      env: { POSTIL_FAKE_READ_PR_TITLE: "1" },
+      includeTarget: false,
+    });
+    expect(result.stdout).toContain(`head=${head}`);
+    expect(result.stdout).toContain("served_pr_title=Preserve feedback mode during compatible releases");
+  }, 120_000);
+
   test("diff-file mode continues to serve repository context from the working tree", async () => {
     const repo = await createFixtureRepo("diff-file-working-tree");
     await writeFile(join(repo, "app.txt"), "working-tree-context\n");
@@ -320,6 +571,23 @@ console.log("fixture-key");
     });
 
     expect(result.stdout).toContain("served_content=working-tree-context");
+  }, 120_000);
+
+  test("serves every pull-request file across bounded GitHub pages", async () => {
+    const repo = await createFixtureRepo("pull-file-pagination");
+    await Promise.all(
+      Array.from({ length: 204 }, (_, index) =>
+        writeFile(join(repo, `file-${index.toString().padStart(3, "0")}.txt`), "changed\n"),
+      ),
+    );
+    await run(["git", "add", "."], repo);
+
+    const result = await runLocalReview(repo, "0", 0, {
+      env: { POSTIL_FAKE_READ_PR_FILES: "1" },
+    });
+
+    expect(result.stdout).toContain("served_pr_files=205");
+    expect(result.stdout).toContain("served_pr_file_pages=4");
   }, 120_000);
 
   test("diff-file mode does not serve a working-tree symlink outside the repository", async () => {
@@ -397,6 +665,43 @@ console.log("fixture-key");
     return commit;
   }
 
+  async function expectRetainedOperationalFailure(
+    result: { stdout: string; stderr: string },
+    path: string,
+  ): Promise<void> {
+    expect(result.stderr).toContain("local review did not complete: job=failed review=failed");
+    expect(result.stdout).not.toContain("Gate: passed");
+    expect(result.stdout).not.toContain("would post PR review");
+    const name = result.stdout.match(/local review database retained: (postil_local_review_\d+_\d+)/)?.[1];
+    expect(name).toBeDefined();
+    let adminUrl = process.env.POSTIL_TEST_DATABASE_URL;
+    if (!adminUrl) {
+      const retained = result.stdout.match(/local review Postgres retained: runtime=(docker|podman) container=(postil-local-review-[\w-]+)/);
+      expect(retained).not.toBeNull();
+      const port = await runCapture([retained![1]!, "port", retained![2]!, "5432/tcp"]);
+      const match = port.match(/^127\.0\.0\.1:(\d+)$/m);
+      expect(match).not.toBeNull();
+      adminUrl = `postgresql://postgres@127.0.0.1:${match![1]}/postgres`;
+    }
+    const endpoint = new URL(adminUrl);
+    endpoint.pathname = `/${name}`;
+    const client = new Client({ connectionString: endpoint.toString() });
+    try {
+      await client.connect();
+      const { rows } = await client.query("SELECT status, envelope, error_message FROM reviews ORDER BY id DESC LIMIT 1");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe("failed");
+      expect(rows[0].error_message).toContain("provider or model output failed");
+      expect(rows[0].envelope.findings).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path, title: "Local provider unavailable" }),
+      ]));
+      const jobs = await client.query("SELECT status FROM jobs WHERE kind = 'review' ORDER BY id DESC LIMIT 1");
+      expect(jobs.rows[0].status).toBe("failed");
+    } finally {
+      await client.end();
+    }
+  }
+
   async function runLocalReview(
     repo: string,
     gateFailing: "0" | "1",
@@ -421,6 +726,7 @@ console.log("fixture-key");
         repo,
         "--repo",
         "local/postil-local",
+        ...(process.env.POSTIL_KEEP_TEST_DATABASE === "1" ? ["--keep-database"] : []),
         ...(options.args ?? []),
       ],
       {
@@ -501,7 +807,7 @@ function fakePostilSource(): string {
   return `#!/usr/bin/env bun
 const args = process.argv.slice(2);
 if (args.length === 1 && args[0] === "--version") {
-  console.log("postil 0.7.0");
+  console.log("postil ${release.hostedCliRelease.slice(1)}");
   process.exit(0);
 }
 if (process.env.POSTIL_FAKE_INVOCATION_MARKER) {
@@ -521,6 +827,9 @@ if (process.env.POSTIL_FAKE_INVOCATION_MARKER) {
     expectedGithubRepoId: process.env.POSTIL_EXPECTED_GITHUB_REPO_ID,
     endpointAuthPresent: Boolean(process.env.POSTIL_ENDPOINT_AUTH_HEADER || process.env.POSTIL_ENDPOINT_AUTH_VALUE),
     configApiBaseAllowed: Boolean(process.env.POSTIL_ALLOW_CONFIG_API_BASE),
+    privateApiBaseAllowed: process.env.POSTIL_ALLOW_PRIVATE_API_BASE === "1",
+    planEndpoint: process.env.POSTIL_LARGE_REVIEW_PLAN_ENDPOINT,
+    planTokenPresent: Boolean(process.env.POSTIL_LARGE_REVIEW_PLAN_TOKEN),
   }));
 }
 const valueAfter = (flag) => {
@@ -533,7 +842,9 @@ const sha = valueAfter("--sha") ?? "1".repeat(40);
 const advisory = valueAfter("--check-run-id");
 const gate = valueAfter("--gate-check-run-id");
 const failing = process.env.POSTIL_FAKE_GATE_FAILING === "1";
-const hasFinding = failing || process.env.POSTIL_FAKE_FINDING === "1";
+const operational = process.env.POSTIL_FAKE_ADVISORY_NEUTRAL === "1";
+const operationalPath = process.env.POSTIL_FAKE_OPERATIONAL_PATH ?? ".postil/provider";
+const hasFinding = failing || operational || process.env.POSTIL_FAKE_FINDING === "1";
 let servedContent;
 if (process.env.POSTIL_FAKE_READ_PATH) {
   const response = await fetch(\`\${process.env.GITHUB_API_URL}/repos/\${repo}/contents/\${process.env.POSTIL_FAKE_READ_PATH}?ref=\${sha}\`);
@@ -544,25 +855,45 @@ if (process.env.POSTIL_FAKE_READ_PR_TITLE === "1") {
   const response = await fetch(\`\${process.env.GITHUB_API_URL}/repos/\${repo}/pulls/\${pr}\`);
   servedPrTitle = (await response.json()).title;
 }
+let servedPrFiles;
+let servedPrFilePages;
+if (process.env.POSTIL_FAKE_READ_PR_FILES === "1") {
+  servedPrFiles = 0;
+  servedPrFilePages = 0;
+  while (true) {
+    servedPrFilePages += 1;
+    const response = await fetch(
+      \`\${process.env.GITHUB_API_URL}/repos/\${repo}/pulls/\${pr}/files?per_page=100&page=\${servedPrFilePages}\`,
+    );
+    const files = await response.json();
+    if (!Array.isArray(files)) throw new Error("pull-request files response is not an array");
+    servedPrFiles += files.length;
+    if (files.length === 0) break;
+  }
+}
 const finding = {
   id: "local-finding-1",
-  path: "app.txt",
-  line: 2,
-  severity: failing ? "error" : "warn",
-  kind: "risk",
+  path: operational ? operationalPath : "app.txt",
+  line: operational ? 1 : 2,
+  severity: failing || operational ? "error" : "warn",
+  kind: operational ? "uncertainty" : "risk",
   confidence: 0.9,
   generatorConfidence: 0.95,
   scorerConfidence: 0.9,
-  generatorKind: "risk",
-  scorerKind: "risk",
+  generatorKind: operational ? "uncertainty" : "risk",
+  scorerKind: operational ? "uncertainty" : "risk",
   scorerReason: "confirmed by fake scorer",
-  title: "Local fixture finding",
-  body: "The local fixture intentionally fails the gate."
+  title: operational ? "Local provider unavailable" : "Local fixture finding",
+  body: operational
+    ? "The local fixture simulates an unavailable model provider."
+    : "The local fixture intentionally fails the gate."
 };
 const findings = hasFinding ? [finding] : [];
 const observations = [];
 if (servedContent !== undefined) observations.push(\`served_content=\${servedContent}\`);
 if (servedPrTitle !== undefined) observations.push(\`served_pr_title=\${servedPrTitle}\`);
+if (servedPrFiles !== undefined) observations.push(\`served_pr_files=\${servedPrFiles}\`);
+if (servedPrFilePages !== undefined) observations.push(\`served_pr_file_pages=\${servedPrFilePages}\`);
 const summary = observations.length > 0
   ? observations.join("\\n")
   : (hasFinding ? "Local fixture found an issue." : "Local fixture passed.");
@@ -572,7 +903,7 @@ const envelope = {
   silent: !hasFinding,
   findings,
   resolved: [],
-  counts: { info: 0, warn: hasFinding && !failing ? 1 : 0, error: failing ? 1 : 0, suppressed: 0, ungrounded: 0 },
+  counts: { info: 0, warn: hasFinding && !failing && !operational ? 1 : 0, error: failing || operational ? 1 : 0, suppressed: 0, ungrounded: 0 },
   confidenceBuckets: hasFinding ? [0, 0, 0, 0, 1] : [0, 0, 0, 0, 0],
   gate: { failOn: "error", failing },
   modelUsed: "fake/test",
@@ -592,6 +923,7 @@ async function patchCheck(id, conclusion, title, summary) {
     body: JSON.stringify({
       status: "completed",
       conclusion,
+      details_url: process.env.POSTIL_DETAILS_URL,
       output: {
         title,
         summary,
@@ -607,9 +939,9 @@ async function patchCheck(id, conclusion, title, summary) {
     })
   });
 }
-await patchCheck(advisory, process.env.POSTIL_FAKE_ADVISORY_NEUTRAL === "1" ? "neutral" : "success", failing ? "1 error, 0 warn, 0 info" : "No merge-relevant findings", envelope.summary);
+await patchCheck(advisory, operational ? "failure" : "success", failing || operational ? "1 error, 0 warn, 0 info" : "No merge-relevant findings", envelope.summary);
 await patchCheck(gate, failing ? "failure" : "success", failing ? "Merge gate failed" : "Merge gate passed", envelope.summary);
-if (hasFinding) {
+if (hasFinding && !operational) {
   await fetch(\`\${process.env.GITHUB_API_URL}/repos/\${repo}/pulls/\${pr}/reviews\`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

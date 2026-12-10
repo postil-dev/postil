@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 const realDb = await import("@/lib/db");
 const realChecks = await import("@/lib/github/checks");
@@ -11,6 +12,7 @@ const completions: Array<{
   conclusion: string;
   title: string;
   summary: string;
+  detailsUrl?: string;
 }> = [];
 const failingCompletionIds = new Set<number>();
 let reconciledCheckRunId: number | null = null;
@@ -68,15 +70,23 @@ mock.module("@/lib/github/checks", () => ({
     conclusion: string,
     title: string,
     summary: string,
+    _signal?: AbortSignal,
+    detailsUrl?: string,
   ) => {
     if (failingCompletionIds.has(id))
       throw new Error(`check-run ${id} unavailable`);
-    completions.push({ id, conclusion, title, summary });
+    completions.push({
+      id,
+      conclusion,
+      title,
+      summary,
+      ...(detailsUrl ? { detailsUrl } : {}),
+    });
   },
   completeExpectedCheckRun: async (
     _token: string,
     _repo: string,
-    expected: { id: number; conclusion: string },
+    expected: { id: number; conclusion: string; detailsUrl?: string },
     title: string,
     summary: string,
   ) => {
@@ -88,6 +98,7 @@ mock.module("@/lib/github/checks", () => ({
       conclusion: expected.conclusion,
       title,
       summary,
+      ...(expected.detailsUrl ? { detailsUrl: expected.detailsUrl } : {}),
     });
   },
 }));
@@ -224,7 +235,7 @@ describe("review terminal check-runs", () => {
     ]);
   });
 
-  test("operational failure fails the gate and neutralizes the advisory check", async () => {
+  test("operational failure fails both the gate and review checks", async () => {
     await failCheckRuns(
       "test-token",
       "postil-dev/postil",
@@ -237,12 +248,51 @@ describe("review terminal check-runs", () => {
       completions.map(({ id, conclusion }) => ({ id, conclusion })),
     ).toEqual([
       { id: 22, conclusion: "failure" },
-      { id: 11, conclusion: "neutral" },
+      { id: 11, conclusion: "failure" },
     ]);
     expect(
       completions.every(({ summary }) => !summary.includes("worker stopped")),
     ).toBe(true);
     expect(completions[0]?.summary).toContain("no review verdict exists");
+  });
+
+  test.each([1, 2])("capacity cleanup renders safe count %s without suggesting the same retry", async (count) => {
+    const diagnostic = `private diagnostic ${crypto.randomUUID()}`;
+    await runCheckRunCleanupJob({
+      installationId: 42, repoFullName: "postil-dev/postil",
+      advisoryCheckRunId: 11, gateCheckRunId: 22, message: diagnostic,
+      coverageCapacity: { unreviewedHunks: count },
+    });
+    expect(completions).toHaveLength(2);
+    for (const completion of completions) {
+      expect(completion.conclusion).toBe("failure");
+      expect(completion.title).toBe("Review coverage incomplete");
+      expect(completion.summary).toContain(`${count} source ${count === 1 ? "hunk" : "hunks"} unreviewed`);
+      expect(completion.summary).toContain("Partial findings are retained");
+      expect(completion.summary).toContain("Reduce the size of the change");
+      expect(completion.summary).not.toMatch(/Push again|re-request/i);
+      expect(completion.summary).not.toContain(diagnostic);
+    }
+  });
+
+  test("capacity metadata rejects malformed or contradictory cleanup before publishing", async () => {
+    for (const coverageCapacity of [null, {}, [], { unreviewedHunks: 0 },
+      { unreviewedHunks: -1 }, { unreviewedHunks: 1.5 }, { unreviewedHunks: "2" },
+      { unreviewedHunks: 0x1_0000_0000 }]) {
+      await expect(runCheckRunCleanupJob({
+        installationId: 42, repoFullName: "postil-dev/postil",
+        advisoryCheckRunId: 11, gateCheckRunId: 22, message: "private detail",
+        coverageCapacity: coverageCapacity as { unreviewedHunks: number },
+      })).rejects.toThrow("check-run cleanup job payload is malformed");
+    }
+    for (const conflict of [{ intent: "neutralize" as const }, { publicationIncomplete: true }]) {
+      await expect(runCheckRunCleanupJob({
+        installationId: 42, repoFullName: "postil-dev/postil",
+        advisoryCheckRunId: 11, gateCheckRunId: 22, message: "private detail",
+        coverageCapacity: { unreviewedHunks: 2 }, ...conflict,
+      })).rejects.toThrow("check-run cleanup job payload is malformed");
+    }
+    expect(completions).toEqual([]);
   });
 
   test("public failure output links the private run without exposing provider detail", async () => {
@@ -265,6 +315,10 @@ describe("review terminal check-runs", () => {
     expect(completions[0]?.summary).toContain(
       "[Review details](https://postil.dev/orgs/postil-dev/runs/run-id)",
     );
+    expect(completions.map(({ detailsUrl }) => detailsUrl)).toEqual([
+      "https://postil.dev/orgs/postil-dev/runs/run-id",
+      "https://postil.dev/orgs/postil-dev/runs/run-id",
+    ]);
   });
 
   test("publication cleanup verifies exact identities and names the publication failure", async () => {
@@ -361,9 +415,9 @@ describe("review terminal check-runs", () => {
       completions.map(({ id, conclusion }) => ({ id, conclusion })),
     ).toEqual([
       { id: 22, conclusion: "failure" },
-      { id: 11, conclusion: "neutral" },
+      { id: 11, conclusion: "failure" },
       { id: 22, conclusion: "failure" },
-      { id: 11, conclusion: "neutral" },
+      { id: 11, conclusion: "failure" },
     ]);
   });
 
@@ -376,7 +430,7 @@ describe("review terminal check-runs", () => {
       "publication failed",
       undefined,
       false,
-      undefined,
+      "https://postil.dev/orgs/postil-dev/runs/run-id",
       undefined,
       false,
     );
@@ -384,8 +438,12 @@ describe("review terminal check-runs", () => {
     expect(completions.map(({ id, conclusion, title }) => ({ id, conclusion, title })))
       .toEqual([
         { id: 22, conclusion: "neutral", title: "Postil gate is advisory" },
-        { id: 11, conclusion: "neutral", title: "Postil gate is advisory" },
+        { id: 11, conclusion: "failure", title: "Review did not complete" },
       ]);
+    expect(completions.map(({ detailsUrl }) => detailsUrl)).toEqual([
+      "https://postil.dev/orgs/postil-dev/runs/run-id",
+      "https://postil.dev/orgs/postil-dev/runs/run-id",
+    ]);
   });
 
   test("durable watchdog cleanup resolves advisory mode at execution time", async () => {
@@ -401,7 +459,7 @@ describe("review terminal check-runs", () => {
     expect(completions.map(({ id, conclusion, title }) => ({ id, conclusion, title })))
       .toEqual([
         { id: 22, conclusion: "neutral", title: "Postil gate is advisory" },
-        { id: 11, conclusion: "neutral", title: "Postil gate is advisory" },
+        { id: 11, conclusion: "failure", title: "Review did not complete" },
       ]);
   });
 
@@ -424,6 +482,10 @@ describe("review terminal check-runs", () => {
     expect(completions.every(({ title }) =>
       title === "Review publication incomplete"
     )).toBe(true);
+    expect(completions.map(({ detailsUrl }) => detailsUrl)).toEqual([
+      "https://postil.dev/orgs/postil-dev/runs/run-id",
+      "https://postil.dev/orgs/postil-dev/runs/run-id",
+    ]);
   });
 
   test("cleanup completes known checks before retrying an unresolved ambiguous peer", async () => {
@@ -438,10 +500,29 @@ describe("review terminal check-runs", () => {
         gateCheckRunMayExist: true,
         message: "worker stopped",
       }),
-    ).rejects.toThrow("check-run cleanup remains incomplete");
+    ).rejects.toThrow(
+      "check-run cleanup remains incomplete: ambiguous gate check-run postil:run:gate is not visible on GitHub",
+    );
 
     expect(
       completions.map(({ id, conclusion }) => ({ id, conclusion })),
-    ).toEqual([{ id: 11, conclusion: "neutral" }]);
+    ).toEqual([{ id: 11, conclusion: "failure" }]);
+  });
+});
+
+describe("check run details link", () => {
+  test("both check runs are created pointing at the review page", () => {
+    // The advisory run is created before the review finishes, so a reader who
+    // opens "View more details" while it is still running gets whatever target
+    // it was created with. Created without one, GitHub falls back to the App's
+    // homepage, which is where the reader lands for the whole run.
+    const source = readFileSync("src/worker/review.ts", "utf8");
+    const creations = [
+      ...source.matchAll(/createCheckRun\([\s\S]{0,400}?\n\s*\{([\s\S]{0,300}?)\},\n\s*\)/gu),
+    ].map((match) => match[1]!);
+    expect(creations.length).toBeGreaterThanOrEqual(2);
+    for (const options of creations) {
+      expect(options).toContain("detailsUrl");
+    }
   });
 });

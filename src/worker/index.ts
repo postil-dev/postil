@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { accessSync, constants } from "node:fs";
 import { hostname } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
@@ -10,8 +11,11 @@ import {
 } from "@/lib/env";
 import { runWebhookRedeliveryPass } from "@/lib/github/webhook-redelivery";
 import {
-  claimJob,
+  claimNextJob,
+  type ClaimOutcome,
   enqueueGateEnforcementSweepOnce,
+  FEEDBACK_REVIEW_JOB_KIND,
+  nextClaimPollDelay,
   pruneCompletedWebhookDeliveries,
   requeueJobsOwnedBy,
   WEBHOOK_DELIVERY_RETENTION_BATCH_SIZE,
@@ -19,6 +23,10 @@ import {
 import { redactSecrets } from "@/lib/redact";
 import { recoverRespondDeliveryJobs } from "@/lib/respond-delivery";
 import { recordServiceHeartbeat } from "@/lib/private-monitoring";
+import {
+  configuredPrivateWorkerRehearsalSandbox,
+  WorkerInterruptionRehearsalError,
+} from "@/lib/private-worker-rehearsal";
 import {
   reportOperationalFailure,
   reportOperationalState,
@@ -61,7 +69,7 @@ const WEBHOOK_REDELIVERY_INTERVAL_MS = readPositiveIntEnv(
 const SHUTDOWN_DRAIN_MS = readPositiveIntEnv("WORKER_SHUTDOWN_DRAIN_MS", 10_000);
 const SHUTDOWN_SETTLE_MS = readPositiveIntEnv("WORKER_SHUTDOWN_SETTLE_MS", 15_000);
 
-const workerId = `${hostname()}-${process.pid}`;
+const workerId = `${hostname()}-${process.pid}-${randomUUID()}`;
 let shuttingDown = false;
 let shutdownPromise: Promise<void> | undefined;
 let wakeWebhookRetention: (() => void) | undefined;
@@ -125,43 +133,48 @@ function sleepUntilHeartbeat(ms: number): Promise<void> {
 async function claimLoop(slot: number): Promise<void> {
   let idleDelayMs = POLL_INTERVAL_MS;
   while (!shuttingDown) {
-    let job;
+    let outcome: ClaimOutcome;
     pendingClaims += 1;
     try {
-      job = await claimJob(getPool(), `${workerId}#${slot}`, PROCESSABLE_JOB_KINDS);
-      if (shuttingDown && job) {
+      outcome = await claimNextJob(getPool(), `${workerId}#${slot}`, PROCESSABLE_JOB_KINDS);
+      if (shuttingDown && outcome.status === "claimed") {
         await requeueJobsOwnedBy(
           getPool(),
           `${workerId}#${slot}`,
           "worker stopped before starting the claim",
-          [job.kind],
-          [job.id],
+          [outcome.job.kind],
+          [outcome.job.id],
         );
         return;
       }
     } catch (err) {
       console.error(`[worker ${slot}] claim error: ${redactSecrets(err)}`);
       if (shuttingDown) return;
-      await sleep(Math.min(idleDelayMs * 2, IDLE_POLL_MAX_MS));
-      idleDelayMs = Math.min(idleDelayMs * 2, IDLE_POLL_MAX_MS);
+      const backoff = nextClaimPollDelay("error", pollDelayState(idleDelayMs));
+      await sleep(backoff.sleepMs);
+      idleDelayMs = backoff.idleDelayMs;
       continue;
     } finally {
       pendingClaims -= 1;
     }
-    if (!job) {
-      await sleep(jitter(idleDelayMs));
-      idleDelayMs = Math.min(idleDelayMs * 2, IDLE_POLL_MAX_MS);
+    if (outcome.status !== "claimed") {
+      const backoff = nextClaimPollDelay(outcome.status, pollDelayState(idleDelayMs));
+      await sleep(jitter(backoff.sleepMs));
+      idleDelayMs = backoff.idleDelayMs;
       continue;
     }
+    const job = outcome.job;
     idleDelayMs = POLL_INTERVAL_MS;
     const controller = new AbortController();
-    if (job.kind === "review") requeueableReviewIds.add(job.id);
+    if (["review", FEEDBACK_REVIEW_JOB_KIND].includes(job.kind)) requeueableReviewIds.add(job.id);
+    // Interrupted reviews stay requeueable through publication: a fresh
+    // attempt supersedes the interrupted one's check-runs, so forced
+    // shutdown requeues every active review claim.
     const run = runClaimedJob(
       job,
       `worker ${slot}`,
       "worker",
       controller.signal,
-      () => requeueableReviewIds.delete(job.id),
     );
     activeRuns.add(run);
     activeControllers.set(job.id, controller);
@@ -209,7 +222,7 @@ async function shutdown(signal: string): Promise<void> {
           getPool(),
           `${workerId}#`,
           "worker shutdown interrupted the claim",
-          ["review"],
+          ["review", FEEDBACK_REVIEW_JOB_KIND],
           activeReviewJobIds,
         ).catch((error) => {
           console.error(`failed to requeue shutdown claims: ${redactSecrets(error)}`);
@@ -223,6 +236,18 @@ async function shutdown(signal: string): Promise<void> {
     process.exit(0);
   })();
   return shutdownPromise;
+}
+
+function pollDelayState(idleDelayMs: number): {
+  idleDelayMs: number;
+  pollIntervalMs: number;
+  idlePollMaxMs: number;
+} {
+  return {
+    idleDelayMs,
+    pollIntervalMs: POLL_INTERVAL_MS,
+    idlePollMaxMs: IDLE_POLL_MAX_MS,
+  };
 }
 
 function jitter(delayMs: number): number {
@@ -351,6 +376,7 @@ function validatePostilBin(): void {
 
 async function main(): Promise<void> {
   validateEnv("worker");
+  configuredPrivateWorkerRehearsalSandbox();
   validatePostilBin();
   // Fail fast if the database is unreachable.
   await getPool().query("SELECT 1");
@@ -377,6 +403,10 @@ async function main(): Promise<void> {
 }
 
 main().catch(async (err) => {
+  if (err instanceof WorkerInterruptionRehearsalError) {
+    console.warn(`[rehearsal] consumed one-shot request ${err.nonce}; exiting worker`);
+    process.exit(86);
+  }
   // Boot failures (e.g. a malformed DATABASE_URL surfacing from getPool) can
   // embed credentials in the error; redact before it hits platform logs.
   reportOperationalFailure("worker", "worker_boot_failed", err);

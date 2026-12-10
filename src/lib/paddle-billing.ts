@@ -3,6 +3,14 @@ import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
 
 import type { Database } from "@/lib/db";
 import { schema } from "@/lib/db";
+import {
+  enqueueCustomerNotification,
+  settlementFailedNotification,
+  subscriptionCanceledNotification,
+  subscriptionPausedNotification,
+  subscriptionPastDueNotification,
+  subscriptionRestoredNotification,
+} from "@/lib/customer-notifications";
 import { optionalEnv, requireEnv } from "@/lib/env";
 import {
   enqueueOperatorAlert,
@@ -716,6 +724,36 @@ export async function applyPaddleWebhookEvent(
               .where(eq(schema.organizations.id, orgId))
               .limit(1)
           )[0];
+          if (organization) {
+            const notification = alertEvent === "subscription_started"
+              ? subscriptionRestoredNotification({
+                  orgId,
+                  orgSlug: organization.slug,
+                  providerSubscriptionId: providerObjectId,
+                  eventId: event.eventId,
+                })
+              : alertEvent === "subscription_past_due"
+                ? subscriptionPastDueNotification({
+                    orgId,
+                    orgSlug: organization.slug,
+                    providerSubscriptionId: providerObjectId,
+                    eventId: event.eventId,
+                  })
+                : alertEvent === "subscription_paused"
+                  ? subscriptionPausedNotification({
+                      orgId,
+                      orgSlug: organization.slug,
+                      providerSubscriptionId: providerObjectId,
+                      eventId: event.eventId,
+                    })
+                  : subscriptionCanceledNotification({
+                      orgId,
+                      orgSlug: organization.slug,
+                      providerSubscriptionId: providerObjectId,
+                      eventId: event.eventId,
+                    });
+            await enqueueCustomerNotification(tx, notification, now);
+          }
           if (organization?.githubOwnerId) {
             await enqueueOperatorAlert(tx, {
               event: alertEvent,
@@ -952,6 +990,17 @@ async function failSettlement(
         .where(eq(schema.organizations.id, settlement.orgId))
         .limit(1)
     )[0];
+    if (organization) {
+      await enqueueCustomerNotification(
+        tx,
+        settlementFailedNotification({
+          orgId: settlement.orgId,
+          orgSlug: organization.slug,
+          settlementId: settlement.id,
+        }),
+        now,
+      );
+    }
     if (organization?.githubOwnerId) {
       await enqueueOperatorAlert(tx, {
         event: "billing_anomaly",

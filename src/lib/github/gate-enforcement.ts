@@ -16,6 +16,8 @@ export type GateEnforcementSignalMatch =
   | "unknown_identity"
   | "none";
 
+export type ProtectionApiStatus = "ok" | "forbidden" | "not_protected" | "error";
+
 export interface GateEnforcementObservation {
   status: GateEnforcementStatus;
   defaultBranch: string;
@@ -26,6 +28,18 @@ export interface GateEnforcementObservation {
     branchProtection: {
       available: boolean;
       requiredStatusChecksPresent: boolean;
+      exactMatch: boolean;
+      match: GateEnforcementSignalMatch;
+    };
+    /**
+     * The dedicated branch-protection endpoint, which always carries each
+     * required check's app binding but needs the App's optional
+     * repository-administration read permission. "forbidden" means the
+     * installation has not granted it; classic evidence then falls back to
+     * the branch summary above.
+     */
+    protectionApi: {
+      status: ProtectionApiStatus;
       exactMatch: boolean;
       match: GateEnforcementSignalMatch;
     };
@@ -52,8 +66,12 @@ interface BranchPayload {
 
 interface RequiredStatusCheck {
   context?: unknown;
-  app_id?: unknown;
   integration_id?: unknown;
+}
+
+interface BranchStatusCheck {
+  context?: unknown;
+  app_id?: unknown;
 }
 
 interface ActiveRule {
@@ -66,9 +84,11 @@ interface ActiveRule {
 type FetchLike = typeof fetch;
 
 /**
- * Read GitHub's effective default-branch rules without requesting additional
- * App permissions. An unreadable source is preserved as unknown rather than
- * guessed from check-run history.
+ * Read GitHub's effective default-branch rules with the App's existing
+ * metadata permission. Active rulesets expose the required integration id;
+ * GitHub's REST OpenAPI schema exposes checks[].app_id for classic branch
+ * protection. Missing or malformed source identity remains unknown rather
+ * than being guessed from check-run history.
  */
 export async function fetchGateEnforcementObservation(
   token: string,
@@ -125,6 +145,48 @@ export async function fetchGateEnforcementObservation(
     protectionError = error.message;
   }
 
+  let protectionApiStatus: ProtectionApiStatus;
+  let protectionApiMatch: GateEnforcementSignalMatch = "none";
+  let protectionApiExactMatch = false;
+  let protectionApiError: string | null = null;
+  // The protection endpoint is an optional evidence source; a thrown network
+  // failure here degrades to "error" so summary and ruleset evidence still
+  // decide. Rate limits and aborts keep their throwing semantics.
+  try {
+    const protectionResponse = await request(
+      fetchImpl,
+      `${base}/repos/${repositoryPath}/branches/${branchPath}/protection`,
+      token,
+      signal,
+    );
+    if (protectionResponse.ok) {
+      const parsedProtection = parseProtectionApi(await protectionResponse.json(), expectedAppId);
+      if (parsedProtection.valid) {
+        protectionApiStatus = "ok";
+        protectionApiMatch = parsedProtection.match;
+        protectionApiExactMatch = parsedProtection.exactMatch;
+      } else {
+        protectionApiStatus = "error";
+        protectionApiError = parsedProtection.error;
+      }
+    } else if (protectionResponse.status === 404) {
+      protectionApiStatus = "not_protected";
+    } else {
+      const error = await githubResponseError("branch protection lookup", protectionResponse);
+      if (error instanceof GithubRateLimitError) throw error;
+      if (protectionResponse.status === 403) {
+        protectionApiStatus = "forbidden";
+      } else {
+        protectionApiStatus = "error";
+        protectionApiError = error.message;
+      }
+    }
+  } catch (error) {
+    if (error instanceof GithubRateLimitError || signal.aborted) throw error;
+    protectionApiStatus = "error";
+    protectionApiError = error instanceof Error ? error.message : String(error);
+  }
+
   let activeRulesAvailable = true;
   let activeRulesPagesRead = 0;
   let activeRulesExactMatch = false;
@@ -167,11 +229,32 @@ export async function fetchGateEnforcementObservation(
     if (!hasNextPage(response.headers.get("link"))) break;
   }
 
-  const exactMatch = branchProtectionExactMatch || activeRulesExactMatch;
+  // The dedicated protection endpoint is authoritative for classic protection
+  // when readable: it names each required check's app binding, and a 404 means
+  // no classic protection exists. Only without it does the branch summary's
+  // possibly identity-less view stand.
+  const classicReadable =
+    protectionApiStatus === "ok" || protectionApiStatus === "not_protected";
+  const exactMatch =
+    protectionApiExactMatch ||
+    activeRulesExactMatch ||
+    (!classicReadable && branchProtectionExactMatch);
   const identityUnknown =
-    branchProtectionMatch === "unknown_identity" || activeRulesMatch === "unknown_identity";
-  const allEvidenceAvailable = protectionAvailable && activeRulesAvailable;
-  const error = [protectionError, rulesError].filter(Boolean).join("; ") || null;
+    (classicReadable
+      ? protectionApiMatch === "unknown_identity"
+      : branchProtectionMatch === "unknown_identity") ||
+    activeRulesMatch === "unknown_identity";
+  const allEvidenceAvailable =
+    (classicReadable || protectionAvailable) && activeRulesAvailable;
+  const error =
+    [classicReadable ? null : protectionError, protectionApiError, rulesError]
+      .filter(Boolean)
+      .join("; ") || null;
+  if (branchProtection === "unknown" && protectionApiStatus === "ok") {
+    branchProtection = "protected";
+  } else if (branchProtection === "unknown" && protectionApiStatus === "not_protected") {
+    branchProtection = "unprotected";
+  }
   return {
     status: exactMatch
       ? "required"
@@ -188,6 +271,11 @@ export async function fetchGateEnforcementObservation(
         requiredStatusChecksPresent,
         exactMatch: branchProtectionExactMatch,
         match: branchProtectionMatch,
+      },
+      protectionApi: {
+        status: protectionApiStatus,
+        exactMatch: protectionApiExactMatch,
+        match: protectionApiMatch,
       },
       activeRules: {
         available: activeRulesAvailable,
@@ -240,24 +328,70 @@ function parseBranchEvidence(value: unknown, expectedAppId: number): {
     return invalidBranchEvidence("GitHub default branch returned invalid required status checks");
   }
   const checks = required.checks;
-  if (checks !== undefined && (!Array.isArray(checks) || !checks.every(isRequiredStatusCheck))) {
-    return invalidBranchEvidence("GitHub default branch returned invalid App-bound status checks");
+  if (checks !== undefined && (!Array.isArray(checks) || !checks.every(isBranchStatusCheck))) {
+    return invalidBranchEvidence("GitHub default branch returned invalid status-check details");
   }
-  const exactChecks = Array.isArray(checks)
+  const checkContexts = Array.isArray(checks)
+    ? checks.map((check) => check.context)
+    : [];
+  const matchingChecks = Array.isArray(checks)
     ? checks.filter((check) => check.context === GATE_ENFORCEMENT_CONTEXT)
     : [];
-  const match = Array.isArray(checks) && exactChecks.length > 0
-    ? classifySignalMatch(exactChecks.map((check) => check.app_id), expectedAppId)
+  const match = matchingChecks.length > 0
+    ? classifySignalMatch(matchingChecks.map((check) => check.app_id), expectedAppId)
     : required.contexts.includes(GATE_ENFORCEMENT_CONTEXT)
       ? "unknown_identity"
       : "none";
   return {
     available: true,
     branchProtection: "protected",
-    requiredStatusChecksPresent: required.contexts.length > 0 || (checks?.length ?? 0) > 0,
+    requiredStatusChecksPresent: required.contexts.length > 0 || checkContexts.length > 0,
     exactMatch: match === "exact_app",
     match,
     error: null,
+  };
+}
+
+function parseProtectionApi(value: unknown, expectedAppId: number):
+  | { valid: true; exactMatch: boolean; match: GateEnforcementSignalMatch }
+  | { valid: false; error: string } {
+  if (!isRecord(value)) {
+    return { valid: false, error: "GitHub branch protection returned an invalid response" };
+  }
+  const required = value.required_status_checks;
+  if (required === undefined || required === null) {
+    return { valid: true, exactMatch: false, match: "none" };
+  }
+  if (!isRecord(required)) {
+    return {
+      valid: false,
+      error: "GitHub branch protection returned invalid required status checks",
+    };
+  }
+  const checks = required.checks;
+  if (checks !== undefined && (!Array.isArray(checks) || !checks.every(isBranchStatusCheck))) {
+    return {
+      valid: false,
+      error: "GitHub branch protection returned invalid status-check details",
+    };
+  }
+  const matchingChecks = Array.isArray(checks)
+    ? checks.filter((check) => check.context === GATE_ENFORCEMENT_CONTEXT)
+    : [];
+  if (matchingChecks.length > 0) {
+    const match = classifySignalMatch(
+      matchingChecks.map((check) => check.app_id),
+      expectedAppId,
+    );
+    return { valid: true, match, exactMatch: match === "exact_app" };
+  }
+  const contexts = required.contexts;
+  const namedByContext =
+    Array.isArray(contexts) && contexts.includes(GATE_ENFORCEMENT_CONTEXT);
+  return {
+    valid: true,
+    match: namedByContext ? "unknown_identity" : "none",
+    exactMatch: false,
   };
 }
 
@@ -318,15 +452,15 @@ function mergeSignalMatch(
   return rank[right] > rank[left] ? right : left;
 }
 
-function isRequiredStatusCheck(value: unknown): value is RequiredStatusCheck {
-  return isRecord(value) && typeof value.context === "string" &&
-    (value.app_id === undefined || value.app_id === null || Number.isInteger(value.app_id));
-}
-
 function isActiveRequiredStatusCheck(value: unknown): value is RequiredStatusCheck {
   return isRecord(value) && typeof value.context === "string" &&
     (value.integration_id === undefined || value.integration_id === null ||
       Number.isInteger(value.integration_id));
+}
+
+function isBranchStatusCheck(value: unknown): value is BranchStatusCheck {
+  return isRecord(value) && typeof value.context === "string" &&
+    (value.app_id === undefined || value.app_id === null || Number.isInteger(value.app_id));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

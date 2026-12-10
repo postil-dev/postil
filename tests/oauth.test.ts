@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { oauthCallbackUrl, publicOrigin, publicRequestUrl } from "@/lib/oauth";
+import {
+  oauthCallbackUrl,
+  publicOrigin,
+  publicRequestUrl,
+  reviewDetailsUrl,
+  safeReturnTarget,
+} from "@/lib/oauth";
 
 const ORIGINAL_PUBLIC_URL = process.env.POSTIL_PUBLIC_URL;
 const ORIGINAL_NODE_ENV = process.env.NODE_ENV;
@@ -33,7 +39,47 @@ describe("OAuth callback URL", () => {
   });
 });
 
+describe("post-authentication return targets", () => {
+  test("keeps same-site paths and queries without fragments", () => {
+    expect(safeReturnTarget("/orgs/postil-dev/settings?tab=billing#private")).toBe(
+      "/orgs/postil-dev/settings?tab=billing",
+    );
+  });
+
+  test("rejects external, protocol-relative, auth-loop, malformed, and oversized targets", () => {
+    for (const target of [
+      "https://evil.example",
+      "//evil.example/path",
+      "/\\evil.example",
+      "/login",
+      "/login/retry",
+      "/api/auth/login",
+      "/api/webhooks/github",
+      "/pricing",
+      `/${"a".repeat(2_049)}`,
+    ]) {
+      expect(safeReturnTarget(target)).toBeUndefined();
+    }
+  });
+});
+
 describe("Public origin for browser-facing redirects", () => {
+  test("builds a privacy-bounded dashboard run URL only from configured public data", () => {
+    process.env.POSTIL_PUBLIC_URL = "https://postil.dev";
+
+    expect(reviewDetailsUrl("run-id", "customer org")).toBe(
+      "https://postil.dev/orgs/customer%20org/runs/run-id",
+    );
+  });
+
+  test("omits dashboard run URLs when no public origin or organization is available", () => {
+    delete process.env.POSTIL_PUBLIC_URL;
+
+    expect(reviewDetailsUrl("run-id", "customer")).toBeUndefined();
+    process.env.POSTIL_PUBLIC_URL = "https://postil.dev";
+    expect(reviewDetailsUrl("run-id", null)).toBeUndefined();
+  });
+
   test("uses POSTIL_PUBLIC_URL, ignoring the proxy-internal request origin", () => {
     process.env.POSTIL_PUBLIC_URL = "https://postil.dev";
 

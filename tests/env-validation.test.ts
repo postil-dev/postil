@@ -13,6 +13,7 @@ const MANAGED_ENV = [
   "GITHUB_OAUTH_CLIENT_ID",
   "GITHUB_OAUTH_CLIENT_SECRET",
   "GITHUB_WEBHOOK_SECRET",
+  "POSTIL_ILERT_WEBHOOK_SECRET",
   "NODE_ENV",
   "POSTIL_PUBLIC_URL",
   "POSTIL_SEALING_KEY",
@@ -33,6 +34,11 @@ const MANAGED_ENV = [
   "BREVO_API_KEY",
   "WORKER_HEARTBEAT_INTERVAL_MS",
   "POSTIL_MONITOR_ALERT_STATE_PATH",
+  "OPENROUTER_MANAGEMENT_API_KEY",
+  "POSTIL_OPENROUTER_DEVELOPMENT_KEY_NAME",
+  "POSTIL_OPENROUTER_PRODUCTION_KEY_NAME",
+  "POSTIL_OPENROUTER_EMERGENCY_KEY_NAME",
+  "POSTIL_OPENROUTER_REVIEW_OUTAGE_THRESHOLD_USD",
   "POSTIL_PADDLE_BILLING_ENABLED",
   "PADDLE_API_KEY",
   "PADDLE_WEBHOOK_SECRET",
@@ -115,49 +121,25 @@ describe("worker startup environment validation", () => {
     expect(deployWorkflow).toContain(
       "jq -ce -f scripts/verify-managed-fleet.jq",
     );
-    expect(deployWorkflow).toContain(
-      'flyctl ssh console --app postil-web --command "bun run hosted:verify-provider"',
-    );
-    expect(deployWorkflow.indexOf("bun run hosted:verify-provider")).toBeLessThan(
-      deployWorkflow.indexOf("bun run jobs:activate-release"),
-    );
+    expect(deployWorkflow).toContain('"bun run jobs:activate-release"');
+    expect(deployWorkflow).toContain("Verify compatible source fleet");
+    expect(deployWorkflow).toContain("Roll back an incomplete managed replacement");
+    expect(deployWorkflow).not.toContain("--skip-release-command");
     expect(flyConfig).toContain('POSTIL_HOSTED_INFERENCE_ENABLED = "1"');
     expect(deployWorkflow).toMatch(
-      /- name: Deploy managed fleet\n\s+id: deploy\n\s+timeout-minutes: 10/,
+      /id: deploy\n\s+timeout-minutes: 10/,
     );
     expect(deployWorkflow).toContain(
-      "always() && steps.deploy.outcome != 'skipped'",
+      "always() && steps.source-fleet.outcome == 'success' && steps.secret-contract.outcome == 'success' && steps.deploy.outputs.attempted == 'true'",
     );
-    expect(deployWorkflow).toContain("restart_failed=0");
-    expect(deployWorkflow).toContain("restart_failed=1");
-    expect(deployWorkflow.indexOf('if [ "${restart_failed}" -ne 0 ]')).toBeGreaterThan(
-      deployWorkflow.indexOf("restart_failed=1"),
-    );
+    expect(deployWorkflow).not.toContain("flyctl machine start");
     expect(deployWorkflow).not.toContain("flyctl logs");
     expect(deployWorkflow).not.toContain("Collect failed rollout diagnostics");
-    expect(deployWorkflow).toContain(
-      "fly_secrets=$(flyctl secrets list --json)",
-    );
-    expect(deployWorkflow).not.toContain("done < <(flyctl secrets list --json");
-    expect(deployWorkflow).toContain(
-      "POSTIL_HOSTED_INFERENCE_ENABLED|POSTIL_PROVISIONAL_HOSTED_ROSTER|REVIEW_MODEL|REVIEW_MODEL_CASCADE",
-    );
-    expect(deployWorkflow).toContain(
-      "The provisional hosted roster requires postil-cli v0.7.0 or newer.",
-    );
-    expect(deployWorkflow).toContain(
-      'flyctl secrets unset --stage "${runtime_override_secrets[@]}"',
-    );
-    const failedSecretList = Bun.spawnSync(
-      [
-        "bash",
-        "-c",
-        "set -euo pipefail; flyctl() { return 37; }; fly_secrets=$(flyctl secrets list --json); printf continued",
-      ],
-      { stderr: "pipe", stdout: "pipe" },
-    );
-    expect(failedSecretList.exitCode).toBe(37);
-    expect(failedSecretList.stdout.toString()).toBe("");
+    expect(deployWorkflow).toContain("Verify runtime secret contract");
+    expect(deployWorkflow).toContain("flyctl secrets list --app postil-web --json");
+    expect(deployWorkflow).not.toContain("flyctl secrets unset");
+    expect(deployWorkflow.match(/flyctl secrets import --stage --app postil-web/g)).toHaveLength(1);
+    expect(deployWorkflow).not.toMatch(/flyctl secrets import(?! --stage --app postil-web)/);
 
     const validFleet = [
       managedMachine("web", "1", "1"),
@@ -166,6 +148,16 @@ describe("worker startup environment validation", () => {
       managedMachine("monitor"),
     ];
     expect(verifyManagedFleet(root, validFleet).exitCode).toBe(0);
+    const equivalentReferences = structuredClone(validFleet);
+    equivalentReferences[0]!.config.image =
+      `registry.fly.io/postil-web@${equivalentReferences[0]!.image_ref.digest}`;
+    expect(verifyManagedFleet(root, equivalentReferences).exitCode).toBe(0);
+    const differentResolvedImage = structuredClone(validFleet);
+    differentResolvedImage[0]!.image_ref.digest = `sha256:${"b".repeat(64)}`;
+    expect(verifyManagedFleet(root, differentResolvedImage).exitCode).not.toBe(0);
+    const unresolvedImage = structuredClone(validFleet);
+    unresolvedImage[0]!.image_ref.digest = "";
+    expect(verifyManagedFleet(root, unresolvedImage).exitCode).not.toBe(0);
     expect(
       verifyManagedFleet(root, [...validFleet, managedMachine("worker", "0", "1")])
         .exitCode,
@@ -217,6 +209,36 @@ describe("worker startup environment validation", () => {
       ]).exitCode,
     ).not.toBe(0);
   });
+
+  test("typechecks deploy source before the remote image build", async () => {
+    const root = join(import.meta.dir, "..");
+    const [deployWorkflow, dockerfile, nextConfig] = await Promise.all([
+      readFile(join(root, ".github/workflows/deploy.yml"), "utf8"),
+      readFile(join(root, "Dockerfile"), "utf8"),
+      readFile(join(root, "next.config.ts"), "utf8"),
+    ]);
+
+    const typecheck = deployWorkflow.indexOf("- name: Verify deploy source types");
+    const secrets = deployWorkflow.indexOf("- name: Verify runtime secret contract");
+    const deploy = deployWorkflow.indexOf("id: deploy\n");
+    expect(typecheck).toBeGreaterThan(-1);
+    expect(deployWorkflow.slice(typecheck, secrets)).toContain(
+      "bun install --frozen-lockfile",
+    );
+    expect(deployWorkflow.slice(typecheck, secrets)).toContain("bunx tsc --noEmit");
+    expect(typecheck).toBeLessThan(secrets);
+    expect(secrets).toBeLessThan(deploy);
+    expect(dockerfile).toContain("ARG POSTIL_DEPLOY_SOURCE_TYPECHECKED=0");
+    expect(dockerfile).toContain(
+      "POSTIL_DEPLOY_SOURCE_TYPECHECKED=${POSTIL_DEPLOY_SOURCE_TYPECHECKED}",
+    );
+    expect(deployWorkflow).toContain(
+      "--build-arg POSTIL_DEPLOY_SOURCE_TYPECHECKED=1",
+    );
+    expect(nextConfig).toContain(
+      'ignoreBuildErrors: process.env.POSTIL_DEPLOY_SOURCE_TYPECHECKED === "1"',
+    );
+  });
 });
 
 function managedMachine(
@@ -231,6 +253,11 @@ function managedMachine(
 ) {
   return {
     state,
+    image_ref: {
+      registry: "registry.fly.io",
+      repository: "postil-web",
+      digest: `sha256:${(image.endsWith(":other") ? "b" : "a").repeat(64)}`,
+    },
     config: {
       image,
       metadata: {
@@ -269,6 +296,10 @@ describe("web startup environment validation", () => {
     process.env.WORKER_HEARTBEAT_INTERVAL_MS = "30000";
     process.env.POSTIL_MONITOR_ALERT_STATE_PATH =
       "/var/lib/postil-monitor/alert-state.json";
+    process.env.OPENROUTER_MANAGEMENT_API_KEY = "management-test-key";
+    process.env.POSTIL_OPENROUTER_DEVELOPMENT_KEY_NAME = "development-test-key";
+    process.env.POSTIL_OPENROUTER_PRODUCTION_KEY_NAME = "production-test-key";
+    process.env.POSTIL_OPENROUTER_EMERGENCY_KEY_NAME = "emergency-test-key";
 
     expect(() => validateEnv("monitor")).not.toThrow();
     delete process.env.BREVO_API_KEY;
@@ -283,6 +314,12 @@ describe("web startup environment validation", () => {
     delete process.env.WORKER_HEARTBEAT_INTERVAL_MS;
     expect(() => validateEnv("monitor")).toThrow(/WORKER_HEARTBEAT_INTERVAL_MS/);
     process.env.WORKER_HEARTBEAT_INTERVAL_MS = "30000";
+    delete process.env.OPENROUTER_MANAGEMENT_API_KEY;
+    delete process.env.POSTIL_OPENROUTER_DEVELOPMENT_KEY_NAME;
+    delete process.env.POSTIL_OPENROUTER_PRODUCTION_KEY_NAME;
+    delete process.env.POSTIL_OPENROUTER_EMERGENCY_KEY_NAME;
+    expect(() => validateEnv("monitor")).not.toThrow();
+    process.env.OPENROUTER_MANAGEMENT_API_KEY = "management-test-key";
     delete process.env.POSTIL_MONITOR_ALERT_STATE_PATH;
     expect(() => validateEnv("monitor")).toThrow(
       /POSTIL_MONITOR_ALERT_STATE_PATH/,
@@ -393,6 +430,21 @@ describe("web startup environment validation", () => {
 
     process.env.POSTIL_OPERATOR_ALERT_EMAIL = "invalid";
     expect(() => validateEnv("web")).toThrow(/must be a valid email address/);
+  });
+
+  test("accepts only a strong optional iLert webhook password", () => {
+    configureRequiredWebEnvironment();
+    delete process.env.POSTIL_ILERT_WEBHOOK_SECRET;
+    expect(() => validateEnv("web")).not.toThrow();
+
+    process.env.POSTIL_ILERT_WEBHOOK_SECRET = "short";
+    expect(() => validateEnv("web")).toThrow(/32 to 512 random printable ASCII bytes/);
+
+    process.env.POSTIL_ILERT_WEBHOOK_SECRET = "0123456789abcdef".repeat(2);
+    expect(() => validateEnv("web")).not.toThrow();
+
+    process.env.POSTIL_ILERT_WEBHOOK_SECRET = "a".repeat(513);
+    expect(() => validateEnv("web")).toThrow(/32 to 512 random printable ASCII bytes/);
   });
 
   test("validates operator alert dashboard links in the worker", () => {

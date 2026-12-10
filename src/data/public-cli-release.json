@@ -1,8 +1,21 @@
 {
   "cliRelease": "v0.7.2",
   "cliCommit": "dcf4e34c4804d4bf64705ab6367c883cea23b33a",
-  "hostedCliRelease": "v0.7.7",
-  "hostedCliCommit": "49d6ccdbe5a066cb1cd30914239a93fb96fd5452",
-  "hostedCliLinuxX86_64Sha256": "9ad97359d20188598686d82b221ba3f398b26e5bc913b658cb0e7626df3d4503",
+  "hostedCliRelease": "v0.9.22",
+  "hostedCliCommit": "a86cb91b0ca424ac5857a36723e20fd5394e58ac",
+  "hostedCliLinuxX86_64Sha256": "50dfa6b2c541c66a71b9530cf84d076ee039b2f3ec281788f9032dcac4512315",
+  "hostedCliDefaultModel": "openai/gpt-6-luna",
+  "hostedCliManagedProfile": {
+    "apiBase": "https://openrouter.ai/api/v1",
+    "apiFormat": "openai-compatible",
+    "model": "openai/gpt-6-luna",
+    "providerName": "Azure",
+    "providerRoute": "azure/eu",
+    "reasoningEffort": "low",
+    "maxOutputTokens": 8000,
+    "temperature": 0.1,
+    "maxPromptPrice": 0.22,
+    "maxCompletionPrice": 1.32
+  },
   "actionCommit": "00442e2340edaa4a681955dbb25e20650ca1514c"
 }

@@ -17,14 +17,31 @@ const MAX_RESPONSE_BYTES = 1_000_000;
 const RECOVERY_METADATA_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const RECOVERY_METADATA_PRUNE_BATCH = 1_000;
 
+const deliveryIdSchema = z
+  .string()
+  .regex(/^(0|[1-9]\d{0,18})$/)
+  .refine((value) => BigInt(value) <= 9_223_372_036_854_775_807n);
+
 const deliverySchema = z.object({
-  id: z.number().int().safe().nonnegative(),
+  id: deliveryIdSchema,
   guid: z.string().min(1).max(128),
   delivered_at: z.string().datetime({ offset: true }),
   redelivery: z.boolean(),
-  status: z.string().min(1).max(80),
   status_code: z.number().int().nullable(),
-  event: z.string().min(1).max(120),
+  status: z.preprocess(
+    (value) => typeof value === "string" && value.trim() !== ""
+      ? value.slice(0, 80)
+      : "pending",
+    z.string().min(1).max(80),
+  ),
+  // Event labels are metadata, not recovery authority. Keep scanning when
+  // GitHub adds a label or returns it late for a pending delivery.
+  event: z.preprocess(
+    (value) => typeof value === "string" && value.trim() !== ""
+      ? value.slice(0, 120)
+      : "unknown",
+    z.string().min(1).max(120),
+  ),
 });
 
 type Delivery = z.infer<typeof deliverySchema>;
@@ -149,6 +166,16 @@ function nextCursor(link: string | null, base: string): string | null {
   return null;
 }
 
+function parseDeliveryJson(text: string): unknown {
+  // GitHub declares delivery IDs as int64 JSON numbers. Preserve their decimal
+  // representation before JSON.parse rounds values above Number.MAX_SAFE_INTEGER.
+  const losslessDeliveryIds = text.replace(
+    /("id"\s*:\s*)(\d+)(?=\s*[,}])/g,
+    '$1"$2"',
+  );
+  return JSON.parse(losslessDeliveryIds);
+}
+
 async function boundedJson(response: Response, signal?: AbortSignal): Promise<unknown> {
   const contentLength = response.headers.get("content-length");
   if (contentLength !== null && /^\d+$/.test(contentLength) && Number(contentLength) > MAX_RESPONSE_BYTES) {
@@ -197,7 +224,7 @@ async function boundedJson(response: Response, signal?: AbortSignal): Promise<un
     offset += chunk.byteLength;
   }
   try {
-    return JSON.parse(new TextDecoder().decode(bytes));
+    return parseDeliveryJson(new TextDecoder().decode(bytes));
   } catch {
     throw new GitHubWebhookRecoveryError(
       "invalid_response",
@@ -273,8 +300,9 @@ function githubHeaders(jwt: string): Record<string, string> {
 
 function outcome(delivery: Delivery): "success" | "failure" | "pending" {
   const statusCode = delivery.status_code;
-  if (delivery.status.toLowerCase() === "pending") return "pending";
-  if (delivery.status === "OK" || (statusCode !== null && statusCode >= 200 && statusCode <= 399)) {
+  const status = delivery.status.toLowerCase();
+  if (status === "pending") return "pending";
+  if (status === "ok" || (statusCode !== null && statusCode >= 200 && statusCode <= 399)) {
     return "success";
   }
   return "failure";
@@ -374,7 +402,7 @@ async function persistPage(
              observed_at = EXCLUDED.observed_at,
              updated_at = EXCLUDED.updated_at`,
       [
-        String(delivery.id),
+        delivery.id,
         delivery.guid,
         new Date(delivery.delivered_at),
         delivery.event,

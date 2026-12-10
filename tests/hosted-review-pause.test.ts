@@ -6,11 +6,13 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Client, Pool } from "pg";
 
 import * as schema from "@/lib/db/schema";
+import { OPERATIONAL_FINDING_PATHS } from "@/lib/envelope";
 import { claimPausedHostedReview } from "@/lib/hosted-review-pause";
 import { getOperatorReviewRows } from "@/lib/operator-reviews";
 
 const TEST_URL = process.env.POSTIL_TEST_DATABASE_URL;
 const describeDb = TEST_URL ? describe : describe.skip;
+const ORIGINAL_PUBLIC_URL = process.env.POSTIL_PUBLIC_URL;
 
 describeDb("paused hosted review claims", () => {
   const databaseName = `postil_hosted_pause_${process.pid}_${Date.now()}`;
@@ -19,6 +21,7 @@ describeDb("paused hosted review claims", () => {
   let repositoryId = 0;
 
   beforeAll(async () => {
+    process.env.POSTIL_PUBLIC_URL = "https://postil.dev";
     adminClient = new Client({ connectionString: TEST_URL });
     await adminClient.connect();
     await adminClient.query(`CREATE DATABASE "${databaseName}"`);
@@ -60,6 +63,8 @@ describeDb("paused hosted review claims", () => {
       await adminClient.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
       await adminClient.end();
     }
+    if (ORIGINAL_PUBLIC_URL === undefined) delete process.env.POSTIL_PUBLIC_URL;
+    else process.env.POSTIL_PUBLIC_URL = ORIGINAL_PUBLIC_URL;
   }, 30_000);
 
   test("admits one concurrent claim for the same head and separate claims for new heads", async () => {
@@ -86,6 +91,7 @@ describeDb("paused hosted review claims", () => {
         claimPausedHostedReview(db, baseClaim, {
           installationId: 81001,
           repoFullName: "pause-test/repo",
+          orgSlug: "pause-test",
         }),
       ),
     );
@@ -100,6 +106,7 @@ describeDb("paused hosted review claims", () => {
       {
         installationId: 81001,
         repoFullName: "pause-test/repo",
+        orgSlug: "pause-test",
       },
     );
     expect(secondHead).not.toBeNull();
@@ -134,11 +141,23 @@ describeDb("paused hosted review claims", () => {
       "SELECT payload FROM jobs WHERE kind = 'check-run-cleanup' ORDER BY id",
     );
     expect(cleanupJobs.rows).toHaveLength(2);
-    expect(cleanupJobs.rows.every(({ payload }) => payload.intent === "neutralize")).toBe(true);
+    expect(
+      cleanupJobs.rows.every(({ payload }) => payload.intent === "fail"),
+    ).toBe(true);
     expect(
       cleanupJobs.rows.every(
         ({ payload }) =>
-          payload.advisoryCheckRunMayExist === true && payload.gateCheckRunMayExist === true,
+          typeof payload.detailsUrl === "string" &&
+          /^https:\/\/postil\.dev\/orgs\/pause-test\/runs\/[0-9a-f-]+$/.test(
+            payload.detailsUrl,
+          ),
+      ),
+    ).toBe(true);
+    expect(
+      cleanupJobs.rows.every(
+        ({ payload }) =>
+          payload.advisoryCheckRunMayExist === true &&
+          payload.gateCheckRunMayExist === true,
       ),
     ).toBe(true);
 
@@ -148,6 +167,7 @@ describeDb("paused hosted review claims", () => {
       {
         installationId: 81001,
         repoFullName: "pause-test/repo",
+        orgSlug: "pause-test",
         checkRunsMayExist: false,
       },
     );
@@ -158,7 +178,7 @@ describeDb("paused hosted review claims", () => {
     expect(darkCleanup.rows[0]?.payload).toMatchObject({
       advisoryCheckRunMayExist: false,
       gateCheckRunMayExist: false,
-      intent: "neutralize",
+      intent: "fail",
     });
 
     await pool!.query(
@@ -177,5 +197,46 @@ describeDb("paused hosted review claims", () => {
     });
     expect(unavailableRows).toHaveLength(3);
     expect(unavailableRows.every(({ status }) => status === "unavailable")).toBe(true);
+
+    for (const [index, path] of OPERATIONAL_FINDING_PATHS.entries()) {
+      await pool!.query(
+        `INSERT INTO reviews (
+           repository_id, pr_number, head_sha, base_sha, status, envelope
+         ) VALUES ($1, $2, $3, 'base', 'completed', $4::jsonb)`,
+        [
+          repositoryId,
+          44 + index,
+          `operational-envelope-${index}`,
+          JSON.stringify({ findings: [{ path }] }),
+        ],
+      );
+    }
+    await pool!.query(
+      `INSERT INTO reviews (
+         repository_id, pr_number, head_sha, base_sha, status, envelope
+       ) VALUES ($1, 47, 'clean-envelope', 'base', 'completed', '{"findings": []}'::jsonb)`,
+      [repositoryId],
+    );
+
+    const effectiveFailedRows = await getOperatorReviewRows(db, {
+      ...filters,
+      status: "failed",
+    });
+    expect(effectiveFailedRows.map(({ headSha }) => headSha).sort()).toEqual([
+      "operational-envelope-0",
+      "operational-envelope-1",
+      "operational-envelope-2",
+      "ordinary-failure",
+    ]);
+    expect(effectiveFailedRows.every(({ status }) => status === "failed")).toBe(true);
+    expect(effectiveFailedRows.every(({ totalRows }) => totalRows === 4)).toBe(true);
+
+    const effectiveCompletedRows = await getOperatorReviewRows(db, {
+      ...filters,
+      status: "completed",
+    });
+    expect(effectiveCompletedRows.map(({ headSha }) => headSha)).toEqual(["clean-envelope"]);
+    expect(effectiveCompletedRows[0]?.status).toBe("completed");
+    expect(effectiveCompletedRows[0]?.totalRows).toBe(1);
   });
 });

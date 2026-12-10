@@ -3,7 +3,10 @@ import { describe, expect, test } from "bun:test";
 import type { Database } from "@/lib/db";
 import { schema } from "@/lib/db";
 import type { Envelope } from "@/lib/envelope";
-import { persistReviewCompletionWithGateMode } from "@/lib/review-completion";
+import {
+  completeReviewPublicationLifecycle,
+  persistReviewCompletionWithGateMode,
+} from "@/lib/review-completion";
 
 function fakeDb(reviewUpdated = true): {
   db: Database;
@@ -21,11 +24,14 @@ function fakeDb(reviewUpdated = true): {
         from() {
           return chain;
         },
+        innerJoin() {
+          return chain;
+        },
         where() {
           return chain;
         },
         limit() {
-          return Promise.resolve([{ repositoryId: 2, prNumber: 1 }]);
+          return Promise.resolve([{ githubRepoId: 21, repositoryId: 2, prNumber: 1 }]);
         },
       };
       return chain;
@@ -94,7 +100,7 @@ const base = {
   configFiles: [],
   configProvenance: { entries: [], degraded: false },
   silent: false,
-  gateFailing: true,
+  gateFailing: false,
   usageAccountingComplete: true,
   usage: [
     {
@@ -155,10 +161,49 @@ describe("review completion transaction", () => {
     ]);
   });
 
+  test("can defer gate synchronization until forge lifecycle reconciliation", async () => {
+    const state = fakeDb();
+
+    expect(
+      await persistReviewCompletionWithGateMode(
+        state.db,
+        { ...base, queueGateStateSync: false },
+        null,
+      ),
+    ).toMatchObject({ completed: true });
+    expect(state.inserted.filter((row) => row.table === schema.usageEvents)).toHaveLength(1);
+    expect(state.inserted.filter((row) => row.table === schema.jobs)).toHaveLength(0);
+  });
+
+  test("marks lifecycle reconciliation and queues the gate in one transaction", async () => {
+    const state = fakeDb();
+
+    await completeReviewPublicationLifecycle(state.db, {
+      reviewId: 7,
+      reviewPublicId: "review-public-id",
+    });
+
+    expect(state.transactions).toBe(1);
+    expect(state.inserted.filter((row) => row.table === schema.jobs)).toHaveLength(1);
+  });
+
   test("records no accounting after losing the completion race", async () => {
     const state = fakeDb(false);
-    expect(await persistReviewCompletionWithGateMode(state.db, base, null))
-      .toMatchObject({ completed: false });
+    expect(
+      await persistReviewCompletionWithGateMode(state.db, base, null),
+    ).toMatchObject({ completed: false });
+    expect(state.inserted).toEqual([]);
+  });
+
+  test("rejects a completion whose claimed gate contradicts its envelope", async () => {
+    const state = fakeDb();
+    await expect(
+      persistReviewCompletionWithGateMode(
+        state.db,
+        { ...base, gateFailing: true },
+        1,
+      ),
+    ).rejects.toThrow("gate truth does not match its envelope");
     expect(state.inserted).toEqual([]);
   });
 });

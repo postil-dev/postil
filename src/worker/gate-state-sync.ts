@@ -4,6 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 
 import { getDb, schema, type Database } from "@/lib/db";
 import {
+  formatDismissedGateFindings,
   formatRemainingGateBlockers,
   getReviewApprovalState,
   lockReviewApprovalState,
@@ -16,30 +17,42 @@ import {
 } from "@/lib/finding-approvals";
 import { lockOrganizationGateMode } from "@/lib/gate-mode";
 import { getInstallationToken } from "@/lib/github/app-auth";
-import { completeCheckRun, getPullRequestHeadSha } from "@/lib/github/checks";
+import { reviewDetailsUrl } from "@/lib/oauth";
+import {
+  GATE_CHECK_NAME,
+  checkRunExternalId,
+  completeExpectedCheckRun,
+  getPullRequestHeadSha,
+} from "@/lib/github/checks";
 
 interface DesiredGateState {
   review: ReviewForApproval;
   gateCheckRunId: number;
   enforced: boolean;
   failing: boolean;
+  conclusion: "success" | "failure" | "neutral";
   title: string;
   summary: string;
+  detailsUrl?: string;
   generation: string;
 }
 
 export async function runGateStateSyncJob(
   payload: GateStateSyncJobPayload,
-  options: { githubTimeoutMs?: number } = {},
+  options: { githubTimeoutMs?: number; db?: Database } = {},
 ): Promise<void> {
+  const db = options.db ?? getDb();
   if (isOrganizationPayload(payload)) {
     validateOrganizationPayload(payload);
-    await runOrganizationGateStateSyncBatch(payload);
+    await runOrganizationGateStateSyncBatch(payload, db);
     return;
   }
   validateReviewPayload(payload);
-  const db = getDb();
   const leaseId = randomUUID();
+  // Publication reconciliation takes the review advisory lock before
+  // updating this row. Keep the same order while the lifecycle wrapper holds
+  // the outer transaction so the publisher lease cannot invert those locks.
+  await lockReviewApprovalState(db, payload.reviewId);
   if (!(await acquireGatePublisherLease(db, payload, leaseId))) return;
   try {
     for (let iteration = 0; iteration < 8; iteration += 1) {
@@ -59,16 +72,23 @@ export async function runGateStateSyncJob(
         signal,
       );
       if (currentHeadSha !== desired.review.headSha) return;
-      await completeCheckRun(
+      await completeExpectedCheckRun(
         token,
         desired.review.repoFullName,
-        desired.gateCheckRunId,
-        desired.enforced ? (desired.failing ? "failure" : "success") : "neutral",
+        {
+          id: desired.gateCheckRunId,
+          name: GATE_CHECK_NAME,
+          externalId: checkRunExternalId(desired.review.publicId, "gate"),
+          headSha: desired.review.headSha,
+          conclusion: desired.conclusion,
+          detailsUrl: desired.detailsUrl,
+        },
         desired.title,
         desired.summary,
         signal,
       );
-      if (!(await renewGatePublisherLease(db, payload.reviewId, leaseId))) return;
+      if (!(await renewGatePublisherLease(db, payload.reviewId, leaseId)))
+        return;
       const converged = await db.transaction(async (tx) => {
         const latest = await loadDesiredGateState(tx, payload);
         if (!latest) return true;
@@ -118,6 +138,10 @@ async function loadDesiredGateState(
         engineGateFailing: schema.reviews.engineGateFailing,
         gateFailing: schema.reviews.gateFailing,
         gateCheckRunId: schema.reviews.gateCheckRunId,
+        publicationLifecycleReconciledAt:
+          schema.reviews.publicationLifecycleReconciledAt,
+        publicationLifecycleRequiredAt:
+          schema.reviews.publicationLifecycleRequiredAt,
         repoFullName: schema.repositories.fullName,
         repositoryEnabled: schema.repositories.enabled,
         orgId: schema.installations.orgId,
@@ -125,6 +149,7 @@ async function loadDesiredGateState(
         githubInstallationId: schema.installations.githubInstallationId,
         githubRepoId: schema.repositories.githubRepoId,
         installationAccountType: schema.installations.accountType,
+        orgSlug: schema.organizations.slug,
       })
       .from(schema.reviews)
       .innerJoin(
@@ -134,6 +159,10 @@ async function loadDesiredGateState(
       .innerJoin(
         schema.installations,
         eq(schema.installations.id, schema.repositories.installationId),
+      )
+      .innerJoin(
+        schema.organizations,
+        eq(schema.organizations.id, schema.installations.orgId),
       )
       .where(
         and(
@@ -149,7 +178,10 @@ async function loadDesiredGateState(
     (row.status !== "completed" && row.status !== "failed") ||
     !row.repositoryEnabled ||
     row.installationSuspended ||
-    !row.gateCheckRunId
+    !row.gateCheckRunId ||
+    (row.status === "completed" &&
+      row.publicationLifecycleRequiredAt &&
+      !row.publicationLifecycleReconciledAt)
   ) return null;
 
   const latest = (
@@ -175,51 +207,80 @@ async function loadDesiredGateState(
     throw new Error("gate state sync review is incomplete");
   }
   const review: ReviewForApproval = { ...row, orgId: row.orgId, envelope };
-  const failing = row.status === "failed"
-    ? true
-    : (await getReviewApprovalState(tx, review)).effectiveGate.failing;
+  const approvalState =
+    row.status === "failed" ? null : await getReviewApprovalState(tx, review);
+  const effectiveGate = approvalState?.effectiveGate;
+  const failing = row.status === "failed" || effectiveGate?.failing === true;
+  const unavailable =
+    row.status === "failed" || effectiveGate?.unavailable === true;
+  const conclusion = !enforced
+    ? "neutral"
+    : failing
+      ? "failure"
+      : unavailable
+        ? "neutral"
+        : "success";
   const title = enforced
-    ? row.status === "failed"
+    ? unavailable
       ? "Review unavailable"
       : failing
-        ? "Postil gate still failing"
-        : "Postil gate approved"
+        ? "Postil gate blocked"
+        : "Postil gate passed"
     : "Postil gate is advisory";
   const summary = !enforced
     ? row.status === "failed"
       ? "Merge blocking is disabled. The incomplete review remains advisory."
       : "Merge blocking is disabled. Review findings remain advisory."
-    : row.status === "failed"
-      ? "Postil could not complete this review. Open the Postil run for details."
+    : unavailable
+      ? failing
+        ? "Postil could not complete this review. The merge check remains blocked."
+        : "Postil could not produce a merge verdict for this commit."
       : failing
         ? `One or more blocking findings remain.\n\n${formatRemainingGateBlockers(
-            (await getReviewApprovalState(tx, review)).effectiveGate,
+            effectiveGate!,
+            approvalState!.dismissalFindingStates ?? [],
           )}`
-        : "An organization admin approved every eligible human judgment finding for this commit.";
+        : [
+            "No blocking findings remain for this commit.",
+            formatDismissedGateFindings(
+              approvalState!.dismissalFindingStates ?? [],
+            ) || null,
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+  const detailsUrl = reviewDetailsUrl(row.publicId, row.orgSlug);
   const generation = JSON.stringify({
     status: row.status,
     gateCheckRunId: row.gateCheckRunId,
     enforced,
     failing,
+    conclusion,
     title,
     summary,
+    detailsUrl,
     headSha: row.headSha,
+    publicationLifecycleReconciledAt:
+      row.publicationLifecycleReconciledAt?.toISOString() ?? null,
+    publicationLifecycleRequiredAt:
+      row.publicationLifecycleRequiredAt?.toISOString() ?? null,
   });
   return {
     review,
     gateCheckRunId: row.gateCheckRunId,
     enforced,
     failing,
+    conclusion,
     title,
     summary,
+    detailsUrl,
     generation,
   };
 }
 
 async function runOrganizationGateStateSyncBatch(
   payload: OrganizationGateStateSyncJobPayload,
+  db: Database,
 ): Promise<void> {
-  const db = getDb();
   const cursorDate = payload.cursor ? new Date(payload.cursor.queuedAt) : null;
   const result = await db.execute(sql<{
     reviewId: string;

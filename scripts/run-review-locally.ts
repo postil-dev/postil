@@ -13,10 +13,11 @@
  * to that localhost server for both the worker and the spawned CLI, so this
  * harness never posts a real GitHub comment, check-run, or review.
  *
- * POSTIL_BIN, when set, must be an absolute executable Postil v0.6.0+ path. The
- * harness resolves and validates it before loading a model credential.
+ * POSTIL_BIN, when set, must be an absolute executable path for the hosted CLI
+ * release pinned by this repository. The harness resolves and validates it
+ * before loading a model credential.
  */
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtemp, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -24,6 +25,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 
 import { Client } from "pg";
 
+import release from "@/data/public-cli-release.json";
 import { seal } from "@/lib/crypto/seal";
 import type { Envelope, Finding } from "@/lib/envelope";
 
@@ -31,6 +33,12 @@ const root = join(import.meta.dir, "..");
 const DEFAULT_INSTALLATION_ID = 990_001;
 const DEFAULT_REPOSITORY_ID = 990_002;
 const DEFAULT_PR_NUMBER = 1;
+const HOSTED_CLI_ARCHIVE = "postil-x86_64-unknown-linux-gnu.tar.gz";
+const MAX_HOSTED_CLI_ARCHIVE_BYTES = 32 * 1024 * 1024;
+const APPROVED_LOCAL_REVIEW_CASCADE =
+  "z-ai/glm-5.2,openai/gpt-5.6-luna,moonshotai/kimi-k2.7-code";
+const APPROVED_LOCAL_REVIEW_FALLBACK =
+  "openai/gpt-5.6-luna,moonshotai/kimi-k2.7-code";
 
 type DiffTarget =
   | { kind: "staged" }
@@ -46,6 +54,7 @@ interface CliOptions {
   repoPath: string;
   repoFullName: string;
   prNumber: number;
+  pullRequestTitle?: string;
   keepDatabase: boolean;
   requireClean: boolean;
   target: DiffTarget;
@@ -58,6 +67,7 @@ interface CheckCreated {
   id: number;
   name: string;
   headSha: string;
+  detailsUrl: string | null;
   body: unknown;
 }
 
@@ -68,6 +78,7 @@ interface CheckCompleted {
   title: string;
   summary: string;
   annotations: number;
+  detailsUrl: string | null;
   body: unknown;
 }
 
@@ -75,6 +86,7 @@ interface LocalCheckRunState {
   id: number;
   name: string;
   external_id: string | null;
+  details_url: string | null;
   head_sha: string;
   status: "in_progress" | "completed";
   conclusion: CheckConclusion | null;
@@ -109,6 +121,12 @@ interface DatabaseHandle {
   cleanup(): Promise<void>;
 }
 
+export interface DisposableDatabaseCleanupPlan {
+  dropDatabase: boolean;
+  stopContainer: boolean;
+  retainContainer: boolean;
+}
+
 interface RunResult {
   reviewId: number;
   jobStatus: string;
@@ -122,6 +140,7 @@ export function parseArgs(argv: string[]): CliOptions {
   let repoPath = process.cwd();
   let repoFullName: string | undefined;
   let prNumber = DEFAULT_PR_NUMBER;
+  let pullRequestTitle: string | undefined;
   let keepDatabase = false;
   let requireClean = false;
   let head: string | undefined;
@@ -135,6 +154,9 @@ export function parseArgs(argv: string[]): CliOptions {
       repoFullName = requireValue(argv, ++index, arg);
     } else if (arg === "--pr") {
       prNumber = positiveInteger(requireValue(argv, ++index, arg), arg);
+    } else if (arg === "--pr-title") {
+      pullRequestTitle = requireValue(argv, ++index, arg).trim();
+      if (!pullRequestTitle) throw new Error("--pr-title must not be empty");
     } else if (arg === "--staged") {
       ensureNoTarget(target);
       target = { kind: "staged" };
@@ -166,6 +188,7 @@ export function parseArgs(argv: string[]): CliOptions {
     repoPath: absoluteRepoPath,
     repoFullName: repoFullName ?? `local/${basename(absoluteRepoPath) || "repo"}`,
     prNumber,
+    pullRequestTitle,
     keepDatabase,
     requireClean,
     target,
@@ -181,7 +204,7 @@ export async function runHarness(options: CliOptions): Promise<RunResult> {
     ["rev-parse", `${selectedHead}^{commit}`],
     syntheticSha("1"),
   );
-  const pullRequestTitle = await gitMaybe(
+  const pullRequestTitle = options.pullRequestTitle ?? await gitMaybe(
     options.repoPath,
     ["show", "-s", "--format=%s", selectedHead],
     "Proposed code change",
@@ -232,6 +255,7 @@ export async function runHarness(options: CliOptions): Promise<RunResult> {
     process.env.DATABASE_URL = database.databaseUrl;
     process.env.POSTIL_CACHE_DIR = cacheDir;
     process.env.GITHUB_API_URL = github.origin;
+    process.env.POSTIL_PUBLIC_URL = github.origin;
     process.env.GITHUB_APP_ID = "1";
     process.env.GITHUB_APP_PRIVATE_KEY = privateKey;
     process.env.POSTIL_SEALING_KEY = sealingKey.toString("hex");
@@ -354,7 +378,10 @@ export function formatRunSummary(result: RunResult): string {
     lines.push("  none");
   } else {
     for (const event of created) {
-      lines.push(`  #${event.id} ${event.name} head=${event.headSha}`);
+      lines.push(
+        `  #${event.id} ${event.name} head=${event.headSha}` +
+          (event.detailsUrl ? ` details=${event.detailsUrl}` : ""),
+      );
     }
   }
 
@@ -368,6 +395,7 @@ export function formatRunSummary(result: RunResult): string {
   } else {
     for (const event of completed) {
       lines.push(`  #${event.id} ${event.conclusion}: ${event.title}`);
+      if (event.detailsUrl) lines.push(`    details=${event.detailsUrl}`);
       for (const line of firstLines(event.summary, 3)) lines.push(`    ${line}`);
       if (event.annotations > 0) lines.push(`    annotations=${event.annotations}`);
     }
@@ -417,7 +445,7 @@ export function formatRunSummary(result: RunResult): string {
   return lines.join("\n");
 }
 
-function createLocalGitHubServer(input: {
+export function createLocalGitHubServer(input: {
   repoPath: string;
   repoFullName: string;
   prNumber: number;
@@ -486,8 +514,13 @@ function createLocalGitHubServer(input: {
         request.method === "GET" &&
         suffix.startsWith(`pulls/${input.prNumber}/files`)
       ) {
-        const page = Number(url.searchParams.get("page") ?? "1");
-        return json(page === 1 ? pullFiles : []);
+        return json(
+          paginateLocalPullFiles(
+            pullFiles,
+            url.searchParams.get("per_page"),
+            url.searchParams.get("page"),
+          ),
+        );
       }
 
       if (request.method === "GET" && suffix.startsWith("contents/")) {
@@ -503,16 +536,25 @@ function createLocalGitHubServer(input: {
         const name = readString(body, "name", "unknown");
         const headSha = readString(body, "head_sha", input.headSha);
         const externalId = readString(body, "external_id", "") || null;
+        const detailsUrl = readString(body, "details_url", "") || null;
         checkRuns.set(id, {
           id,
           name,
           external_id: externalId,
+          details_url: detailsUrl,
           head_sha: headSha,
           status: "in_progress",
           conclusion: null,
           output: null,
         });
-        events.push({ type: "check-created", id, name, headSha, body });
+        events.push({
+          type: "check-created",
+          id,
+          name,
+          headSha,
+          detailsUrl,
+          body,
+        });
         console.log(`[local github] would create check-run #${id} ${name} on ${headSha}`);
         return json({ id });
       }
@@ -550,18 +592,7 @@ function createLocalGitHubServer(input: {
       const checkMatch = suffix.match(/^check-runs\/(\d+)$/);
       if (request.method === "GET" && checkMatch) {
         const checkRun = checkRuns.get(Number(checkMatch[1]));
-        if (!checkRun) return notFound();
-        // Preserve a local model envelope when a CLI version marks the
-        // advisory result neutral. Production verifies GitHub unchanged; only
-        // this disposable fake normalizes its verification read-back, while
-        // the recorded PATCH remains neutral for diagnostics and tests.
-        return json(
-          checkRun.name === "postil/review" &&
-              checkRun.status === "completed" &&
-              checkRun.conclusion === "neutral"
-            ? { ...checkRun, conclusion: "success" }
-            : checkRun,
-        );
+        return checkRun ? json(checkRun) : notFound();
       }
       if (request.method === "PATCH" && checkMatch) {
         const body = await request.json().catch(() => ({}));
@@ -574,6 +605,12 @@ function createLocalGitHubServer(input: {
         checkRun.conclusion = conclusion;
         const title = readString(output, "title", "No title");
         const summary = readString(output, "summary", "");
+        const detailsUrl = readString(
+          body,
+          "details_url",
+          checkRun.details_url ?? "",
+        ) || null;
+        checkRun.details_url = detailsUrl;
         checkRun.output = { title, summary };
         const annotations = Array.isArray(output.annotations) ? output.annotations.length : 0;
         events.push({
@@ -583,6 +620,7 @@ function createLocalGitHubServer(input: {
           title,
           summary,
           annotations,
+          detailsUrl,
           body,
         });
         console.log(`[local github] would complete check-run #${id} as ${conclusion}: ${title}`);
@@ -650,9 +688,91 @@ export function pullFilesFromDiff(diffText: string): LocalPullFile[] {
   });
 }
 
+export function paginateLocalPullFiles(
+  pullFiles: readonly LocalPullFile[],
+  requestedPerPage: string | null,
+  requestedPage: string | null,
+): LocalPullFile[] {
+  const parsedPerPage = Number(requestedPerPage ?? "30");
+  const parsedPage = Number(requestedPage ?? "1");
+  const perPage =
+    Number.isSafeInteger(parsedPerPage) && parsedPerPage > 0
+      ? Math.min(parsedPerPage, 100)
+      : 30;
+  const page =
+    Number.isSafeInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1;
+  const start = (page - 1) * perPage;
+  return pullFiles.slice(start, start + perPage);
+}
+
 function repositoryPathFromMarker(marker: string | undefined): string | undefined {
   if (!marker || marker === "/dev/null") return undefined;
   return marker.startsWith("a/") || marker.startsWith("b/") ? marker.slice(2) : marker;
+}
+
+const DISPOSABLE_POSTGRES_IMAGE = "postgres:17.2-alpine";
+const CONTAINER_RUNTIMES = ["docker", "podman"] as const;
+
+export function disposablePostgresRunArgs(
+  containerName: string,
+  port: number,
+  keepDatabase: boolean,
+): string[] {
+  return [
+    "run",
+    "-d",
+    ...(keepDatabase
+      ? ["--label", "dev.postil.local-review-retained=true"]
+      : ["--rm"]),
+    "--name",
+    containerName,
+    "-e",
+    "POSTGRES_HOST_AUTH_METHOD=trust",
+    "-p",
+    `127.0.0.1:${port}:5432`,
+    DISPOSABLE_POSTGRES_IMAGE,
+  ];
+}
+
+export function disposableDatabaseCleanupPlan(
+  keepDatabase: boolean,
+  selfStartedContainer: boolean,
+): DisposableDatabaseCleanupPlan {
+  return {
+    dropDatabase: !keepDatabase,
+    stopContainer: selfStartedContainer && !keepDatabase,
+    retainContainer: selfStartedContainer && keepDatabase,
+  };
+}
+
+/**
+ * Start the disposable Postgres container under whichever runtime can create
+ * it, and name that runtime so the caller can stop what it started. Reporting a
+ * version proves only that a client is installed: an image whose OCI runtime
+ * rejects its own configuration passes that check and fails at creation, so the
+ * probe has to be the creation itself. Docker comes first because CI provides
+ * it. A failed attempt leaves nothing running.
+ */
+async function startDisposablePostgres(
+  containerName: string,
+  port: number,
+  keepDatabase: boolean,
+): Promise<string> {
+  const failures: string[] = [];
+  for (const runtime of CONTAINER_RUNTIMES) {
+    try {
+      await run([
+        runtime,
+        ...disposablePostgresRunArgs(containerName, port, keepDatabase),
+      ]);
+      return runtime;
+    } catch (error) {
+      failures.push(`${runtime}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  throw new Error(
+    `no container runtime could start ${DISPOSABLE_POSTGRES_IMAGE}; set POSTIL_TEST_DATABASE_URL to a local Postgres instead\n${failures.join("\n")}`,
+  );
 }
 
 async function createDisposableDatabase(
@@ -660,11 +780,16 @@ async function createDisposableDatabase(
   keepDatabase: boolean,
 ): Promise<DatabaseHandle> {
   let containerName: string | undefined;
+  let containerRuntime: string | undefined;
   let adminUrl = process.env.POSTIL_TEST_DATABASE_URL;
   if (!adminUrl) {
     const port = await freePort();
     containerName = `postil-local-review-${process.pid}-${randomBytes(3).toString("hex")}`;
-    await run(["podman", "run", "-d", "--rm", "--name", containerName, "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-p", `127.0.0.1:${port}:5432`, "postgres:17.2-alpine"]);
+    containerRuntime = await startDisposablePostgres(
+      containerName,
+      port,
+      keepDatabase,
+    );
     adminUrl = `postgresql://postgres@127.0.0.1:${port}/postgres`;
   }
   assertLocalDatabase(adminUrl);
@@ -684,7 +809,11 @@ async function createDisposableDatabase(
   return {
     databaseUrl: databaseUrl.toString(),
     async cleanup() {
-      if (!keepDatabase) {
+      const plan = disposableDatabaseCleanupPlan(
+        keepDatabase,
+        Boolean(containerName && containerRuntime),
+      );
+      if (plan.dropDatabase) {
         const cleanupClient = new Client({ connectionString: adminUrl });
         await cleanupClient.connect().catch(() => undefined);
         await cleanupClient
@@ -694,7 +823,14 @@ async function createDisposableDatabase(
       } else {
         console.log(`local review database retained: ${databaseName}`);
       }
-      if (containerName) await run(["podman", "stop", containerName]).catch(() => undefined);
+      if (plan.stopContainer && containerName && containerRuntime) {
+        await run([containerRuntime, "stop", containerName]).catch(() => undefined);
+      }
+      if (plan.retainContainer && containerName && containerRuntime) {
+        console.log(
+          `local review Postgres retained: runtime=${containerRuntime} container=${containerName}`,
+        );
+      }
     },
   };
 }
@@ -983,13 +1119,15 @@ Options:
   --repo-path PATH    Git repository containing the local diff. Defaults to cwd.
   --repo OWNER/NAME   Synthetic repository slug exposed by the local fake GitHub API.
   --pr NUMBER         Synthetic pull request number. Defaults to 1.
-  --keep-database     Keep the disposable database for inspection.
+  --pr-title TITLE    Pull request title. Defaults to the selected commit subject.
+  --keep-database     Keep the database for inspection. A self-started Postgres container remains running.
   --require-clean     Exit 1 when any surviving finding would be posted.
 `);
 }
 
 async function ensureLocalModelCredential(): Promise<void> {
   let openRouterApiKey = process.env.OPENROUTER_API_KEY?.trim() ?? "";
+  const requestedCascade = process.env.REVIEW_MODEL_CASCADE?.trim();
 
   if (!openRouterApiKey) {
     const trustedHome = await resolveTrustedHome();
@@ -1053,41 +1191,123 @@ async function ensureLocalModelCredential(): Promise<void> {
   process.env.POSTIL_HOSTED_MODE = "0";
   process.env.REVIEW_MODEL =
     process.env.POSTIL_LOCAL_REVIEW_MODEL?.trim() || "z-ai/glm-5.2";
-  // The CLI deduplicates the model chain. Repeating the primary model yields
-  // one attempt, while an empty cascade variable would retain built-in defaults.
-  process.env.REVIEW_MODEL_CASCADE = process.env.REVIEW_MODEL;
+  // Ignore inherited provider choices except for the repository-approved
+  // chain used by the required local quality gate. The gate includes the
+  // primary model first, while the CLI variable contains fallback entries.
+  process.env.REVIEW_MODEL_CASCADE =
+    requestedCascade === APPROVED_LOCAL_REVIEW_CASCADE
+      ? APPROVED_LOCAL_REVIEW_FALLBACK
+      : process.env.REVIEW_MODEL;
   process.env.POSTIL_DISABLE_SCORER = "1";
   delete process.env.REVIEW_SCORER_MODEL;
 }
 
-async function ensureTrustedPostilExecutable(): Promise<void> {
-  const trustedHome = await resolveTrustedHome();
-  const explicit = process.env.POSTIL_BIN?.trim();
-  if (explicit && !isAbsolute(explicit)) {
-    throw new Error("POSTIL_BIN must be an absolute path for local review");
-  }
-  const candidates = explicit
-    ? [explicit]
-    : [
-        join(trustedHome, ".local", "bin", "postil"),
-        "/usr/local/bin/postil",
-        "/usr/bin/postil",
-      ];
-  let executable: string | undefined;
-  for (const candidate of candidates) {
-    try {
-      const resolved = await realpath(candidate);
-      const metadata = await stat(resolved);
-      if (metadata.isFile() && (metadata.mode & 0o111) !== 0) {
-        executable = resolved;
-        break;
-      }
-    } catch {
-      // Try the next trusted installation location.
+async function readBoundedResponse(response: Response): Promise<Uint8Array> {
+  if (!response.body) throw new Error("hosted CLI download returned no body");
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const reader = response.body.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_HOSTED_CLI_ARCHIVE_BYTES) {
+      await reader.cancel();
+      throw new Error("hosted CLI download exceeded the archive size limit");
     }
+    chunks.push(value);
   }
-  if (!executable) {
-    throw new Error("no executable Postil binary exists in a trusted installation location");
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+export async function downloadHostedPostilExecutable(
+  options: {
+    url?: string;
+    expectedSha256?: string;
+    temporaryRoot?: string;
+    attempts?: number;
+  } = {},
+): Promise<{
+  executable: string;
+  cleanup(): Promise<void>;
+}> {
+  const directory = await mkdtemp(
+    join(options.temporaryRoot ?? tmpdir(), "postil-local-review-cli-"),
+  );
+  try {
+    const url = options.url ??
+      `https://github.com/postil-dev/postil-cli/releases/download/` +
+        `${release.hostedCliRelease}/${HOSTED_CLI_ARCHIVE}`;
+    const attempts = options.attempts ?? 3;
+    let bytes: Uint8Array | undefined;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        const response = await fetch(url, {
+          redirect: "follow",
+          signal: AbortSignal.timeout(60_000),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        bytes = await readBoundedResponse(response);
+        break;
+      } catch {
+        if (attempt === attempts) {
+          throw new Error(
+            `could not download the pinned hosted CLI ${release.hostedCliRelease}`,
+          );
+        }
+        await Bun.sleep(250 * 2 ** (attempt - 1));
+      }
+    }
+    if (!bytes) throw new Error("hosted CLI download returned no archive");
+    const checksum = createHash("sha256").update(bytes).digest("hex");
+    if (checksum !== (options.expectedSha256 ?? release.hostedCliLinuxX86_64Sha256)) {
+      throw new Error("downloaded hosted CLI archive failed checksum verification");
+    }
+    const archive = join(directory, HOSTED_CLI_ARCHIVE);
+    await Bun.write(archive, bytes);
+    const extract = Bun.spawn(
+      ["/usr/bin/tar", "-xzf", archive, "-C", directory],
+      { stdout: "ignore", stderr: "pipe" },
+    );
+    const [stderr, exitCode] = await Promise.all([
+      new Response(extract.stderr).text(),
+      extract.exited,
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(
+        `could not extract the pinned hosted CLI archive` +
+          (stderr.trim() ? `: ${stderr.trim()}` : ""),
+      );
+    }
+    return {
+      executable: join(directory, "postil"),
+      cleanup: () => rm(directory, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function configurePostilExecutable(
+  executable: string,
+  trustedHome: string,
+): Promise<void> {
+  let resolved: string;
+  try {
+    resolved = await realpath(executable);
+    const metadata = await stat(resolved);
+    if (!metadata.isFile() || (metadata.mode & 0o111) === 0) throw new Error();
+  } catch {
+    throw new Error("Postil binary is unavailable or not executable");
   }
   const trustedPath = [
     "/usr/bin",
@@ -1096,9 +1316,9 @@ async function ensureTrustedPostilExecutable(): Promise<void> {
     join(trustedHome, ".volta", "bin"),
     join(trustedHome, ".bun", "bin"),
     join(trustedHome, ".local", "bin"),
-    dirname(executable),
+    dirname(resolved),
   ].join(":");
-  const child = Bun.spawn([executable, "--version"], {
+  const child = Bun.spawn([resolved, "--version"], {
     env: { HOME: trustedHome, PATH: trustedPath },
     stdout: "pipe",
     stderr: "pipe",
@@ -1108,21 +1328,48 @@ async function ensureTrustedPostilExecutable(): Promise<void> {
     new Response(child.stderr).text(),
     child.exited,
   ]);
-  const versionMatch = /^postil (\d+)\.(\d+)\.(\d+)(?:\+[^\s]+)?$/m.exec(stdout.trim());
-  const supported =
-    exitCode === 0 &&
-    versionMatch !== null &&
-    (Number(versionMatch[1]) > 0 || Number(versionMatch[2]) >= 6);
-  if (!supported) {
+  const expectedVersion = `postil ${release.hostedCliRelease.slice(1)}`;
+  if (exitCode !== 0 || stdout.trim() !== expectedVersion) {
     throw new Error(
-      `local review requires Postil v0.6.0 or newer; ${executable} reported ${JSON.stringify((stdout || stderr).trim())}`,
+      `local review requires ${release.hostedCliRelease}; ` +
+        `${resolved} reported ${JSON.stringify((stdout || stderr).trim())}`,
     );
   }
-  const supportsBoundedReview =
-    Number(versionMatch[1]) > 0 || Number(versionMatch[2]) >= 7;
-  process.env.POSTIL_LOCAL_REVIEW_BOUNDED = supportsBoundedReview ? "1" : "0";
-  process.env.POSTIL_BIN = executable;
+  process.env.POSTIL_LOCAL_REVIEW_BOUNDED = "1";
+  process.env.POSTIL_BIN = resolved;
   process.env.PATH = trustedPath;
+}
+
+async function ensureTrustedPostilExecutable(): Promise<() => Promise<void>> {
+  const trustedHome = await resolveTrustedHome();
+  const explicit = process.env.POSTIL_BIN?.trim();
+  if (explicit && !isAbsolute(explicit)) {
+    throw new Error("POSTIL_BIN must be an absolute path for local review");
+  }
+  if (explicit) {
+    await configurePostilExecutable(explicit, trustedHome);
+    return async () => undefined;
+  }
+  for (const candidate of [
+    join(trustedHome, ".local", "bin", "postil"),
+    "/usr/local/bin/postil",
+    "/usr/bin/postil",
+  ]) {
+    try {
+      await configurePostilExecutable(candidate, trustedHome);
+      return async () => undefined;
+    } catch {
+      // Download the repository-authoritative release if no installed candidate matches.
+    }
+  }
+  const downloaded = await downloadHostedPostilExecutable();
+  try {
+    await configurePostilExecutable(downloaded.executable, trustedHome);
+    return downloaded.cleanup;
+  } catch (error) {
+    await downloaded.cleanup().catch(() => undefined);
+    throw error;
+  }
 }
 
 async function resolveTrustedHome(): Promise<string> {
@@ -1154,9 +1401,10 @@ function clearInjectedGitEnvironment(): void {
 }
 
 if (import.meta.main) {
+  let cleanupPostil: () => Promise<void> = async () => undefined;
   try {
     const options = parseArgs(process.argv.slice(2));
-    await ensureTrustedPostilExecutable();
+    cleanupPostil = await ensureTrustedPostilExecutable();
     clearInjectedGitEnvironment();
     await ensureLocalModelCredential();
     const result = await runHarness(options);
@@ -1167,5 +1415,7 @@ if (import.meta.main) {
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exitCode = 2;
+  } finally {
+    await cleanupPostil().catch(() => undefined);
   }
 }
