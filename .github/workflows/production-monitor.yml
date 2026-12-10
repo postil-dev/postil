@@ -592,6 +592,9 @@ jobs:
   resolve-release-recovery:
     name: Resolve release recovery alert
     needs: release-recovery
+    # Scheduled capability checks cannot attest that an abandoned five-machine
+    # fleet, including its sole monitor and collection, was restored. Only the
+    # exact-run recovery helper emits fleet-clear after that final proof.
     if: ${{ always() && needs.release-recovery.result == 'success' && needs.release-recovery.outputs.fleet-clear == 'true' }}
     permissions:
       contents: read
