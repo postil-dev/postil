@@ -35,6 +35,54 @@ const LABEL_STYLE: Record<Change["label"], string> = {
 
 const RELEASES: Release[] = [
   {
+    version: "0.9.22",
+    date: "November 19, 2026",
+    summary:
+      "CLI v0.9.22 accepts valid empty-file and rename-only diffs.",
+    changes: [
+      {
+        label: "Fixed",
+        text: "Reconstructed diffs accept complete markers for empty additions, deletions and renames without text hunks. Malformed change sections still fail validation.",
+      },
+      {
+        label: "Changed",
+        text: "The default review model is GPT-6 Luna.",
+      },
+    ],
+  },
+  {
+    version: "0.9.21",
+    date: "November 7, 2026",
+    summary:
+      "CLI v0.9.21 can retry an invalid model decision before a review fails.",
+    changes: [
+      {
+        label: "Fixed",
+        text: "If a model gives an invalid decision about a finding, the CLI asks it to correct the response once. That retry keeps the original findings and evidence and respects the review's prompt and spending limits.",
+      },
+      {
+        label: "Security",
+        text: "Updated TLS certificate verification dependencies.",
+      },
+    ],
+  },
+  {
+    version: "0.9.19",
+    date: "September 30, 2026",
+    summary:
+      "Incremental re-reviews are judged against the complete pull-request change instead of each new commit in isolation.",
+    changes: [
+      {
+        label: "Fixed",
+        text: "A follow-up commit that cleans up references to code removed earlier in the pull request is no longer reported as a regression; incremental reviews compare against the complete change under review.",
+      },
+      {
+        label: "Fixed",
+        text: "An unresolved check of a finding on a file deleted later in the pull request no longer fails the whole review.",
+      },
+    ],
+  },
+  {
     version: "0.9.17",
     date: "September 23, 2026",
     summary:
