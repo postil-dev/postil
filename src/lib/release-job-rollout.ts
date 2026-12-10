@@ -471,6 +471,33 @@ const REVIEWED_FEEDBACK_CONTROL_MIGRATION = {
   hash: "ae760e265f2a6f6fbaf1bad71c6e3552bb25f819a285f8e9f02db2f7a110d8d8",
 } as const;
 
+const REVIEWED_DIAGNOSTIC_ARCHIVE_MIGRATION = {
+  folderMillis: 1796040000000,
+  hash: "fd90f43a0b251641a8a4b777ab2c7c6b3cf8c3e7ea8e17ab03dfb583c447969b",
+} as const;
+
+/** Apply the scoped archive only after the reviewed feedback control schema. */
+export async function applyReviewedDiagnosticArchiveMigration(
+  pool: Pool,
+  sourceReleaseSha: string,
+  releaseSha: string,
+  protocol: string,
+  migrations: readonly ManagedReleaseMigrationIdentity[],
+  source: string,
+  options: { dryRun?: boolean } = {},
+): Promise<boolean> {
+  checkedMigrationIdentities(migrations);
+  const predecessor = migrations.filter((migration) =>
+    migration.folderMillis < REVIEWED_DIAGNOSTIC_ARCHIVE_MIGRATION.folderMillis
+  ).sort((left, right) => right.folderMillis - left.folderMillis)[0];
+  if (predecessor?.folderMillis !== REVIEWED_FEEDBACK_CONTROL_MIGRATION.folderMillis ||
+      predecessor.hash !== REVIEWED_FEEDBACK_CONTROL_MIGRATION.hash) {
+    throw new Error("diagnostic archive migration requires the reviewed feedback control predecessor");
+  }
+  return applyExactReviewedMigration(pool, sourceReleaseSha, releaseSha, protocol,
+    migrations, source, REVIEWED_DIAGNOSTIC_ARCHIVE_MIGRATION, options);
+}
+
 /** Apply the feedback control only after the reviewed monitor delivery schema. */
 export async function applyReviewedFeedbackControlMigration(
   pool: Pool,

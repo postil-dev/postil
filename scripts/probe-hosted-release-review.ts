@@ -12,12 +12,19 @@ export const remoteReviewProgram = String.raw`(async () => {
   if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input.repository)||
      !exactId(input.pr)||!exactId(input.checkRun)||!exactSha(input.head)||
      !exactSha(input.target)||!/^postil [0-9]+\.[0-9]+\.[0-9]+$/.test(input.version)||
-     !/^[0-9a-f]{64}$/.test(input.hash)||!exactId(input.deadline))throw Error('invalid input');
-  const end=Math.min(Date.now()+9*60*1000,input.deadline*1000-35*60*1000);
-  if(end-Date.now()<8*60*1000)throw Error('insufficient recovery budget');
-  const db=new Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:3000,query_timeout:5000,statement_timeout:5000});
+     !/^[0-9a-f]{64}$/.test(input.hash)||!exactId(input.deadline)||
+     !['request','observe'].includes(input.phase)||
+     (input.watermark!==undefined&&(!Number.isSafeInteger(input.watermark)||input.watermark<0))||
+     (input.phase==='observe'&&input.watermark===undefined))throw Error('invalid input');
+  if(process.env.POSTIL_RELEASE_SHA!==input.target)throw Error('wrong executing release');
+  // Machines exec has a 60-second transport limit. No remote invocation waits
+  // for a hosted review; the deployment runner owns the overall deadline.
+  const end=Math.min(Date.now()+40*1000,input.deadline*1000-35*60*1000);
+  if(end-Date.now()<30*1000)throw Error('insufficient recovery budget');
+  const db=new Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:3000,query_timeout:500,
+    options:'-c default_transaction_read_only=on -c statement_timeout=500ms -c lock_timeout=100ms'});
   await db.connect();
-  const read=async(query,args)=>{await db.query('BEGIN READ ONLY');try{const result=await db.query(query,args);await db.query('COMMIT');return result.rows;}catch(error){await db.query('ROLLBACK');throw error;}};
+  const read=async(query,args)=>{if(end-Date.now()<1000)throw Error('acceptance deadline');return(await db.query(query,args)).rows;};
   const owner=await read(
     'SELECT i.github_installation_id AS installation, i.suspended, r.github_repo_id AS repo_id, r.enabled, r.full_name FROM repositories r JOIN installations i ON i.id=r.installation_id WHERE r.full_name=$1',
     [input.repository]);
@@ -71,8 +78,8 @@ export const remoteReviewProgram = String.raw`(async () => {
      !Array.isArray(selected.pull_requests)||selected.pull_requests.length!==1||
      selected.pull_requests[0]?.number!==input.pr||selected.pull_requests[0]?.head?.sha!==input.head)throw Error('check run association changed');
   const observations=async(watermark)=>read(
-    'SELECT v.id, v.public_id, v.status, v.error_message IS NULL AS no_error, v.finished_at IS NOT NULL AS finished, v.advisory_check_run_id AS advisory, v.gate_check_run_id AS gate, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.line=$6) AS cli_match FROM reviews v JOIN repositories r ON r.id=v.repository_id WHERE r.github_repo_id=$1 AND v.pr_number=$2 AND v.head_sha=$3 AND v.source_github_installation_id=$4 AND v.source_github_repo_id=$1 AND v.source_repo_full_name=$5 AND v.trigger_source=\'github_check_rerun\' AND v.trigger_context->>\'webhookEvent\'=\'check_run\' AND v.trigger_context->>\'webhookAction\'=\'rerequested\' AND v.trigger_context->>\'checkName\'=$7 AND v.id>$8 ORDER BY v.id LIMIT 10',
-    [repoId,input.pr,input.head,installation,input.repository,'postil CLI version '+input.version.slice('postil '.length),selected.name,watermark]);
+    'SELECT v.id, v.public_id, v.status, v.error_message IS NULL AS no_error, v.finished_at IS NOT NULL AS finished, v.advisory_check_run_id AS advisory, v.gate_check_run_id AS gate, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.line=$6) AS cli_match, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.seq=1 AND l.line=$9) AS release_match FROM reviews v JOIN repositories r ON r.id=v.repository_id WHERE r.github_repo_id=$1 AND v.pr_number=$2 AND v.head_sha=$3 AND v.source_github_installation_id=$4 AND v.source_github_repo_id=$1 AND v.source_repo_full_name=$5 AND v.trigger_source=\'github_check_rerun\' AND v.trigger_context->>\'webhookEvent\'=\'check_run\' AND v.trigger_context->>\'webhookAction\'=\'rerequested\' AND v.trigger_context->>\'checkName\'=$7 AND v.id>$8 ORDER BY v.id LIMIT 10',
+    [repoId,input.pr,input.head,installation,input.repository,'postil CLI version '+input.version.slice('postil '.length),selected.name,watermark,'postil worker release '+input.target]);
   const terminalCheck=async(id,name,publicId)=>{
     if(!exactId(Number(id)))return false;
     const check=await request('/repos/'+input.repository+'/check-runs/'+id,token);
@@ -81,46 +88,85 @@ export const remoteReviewProgram = String.raw`(async () => {
       check.status==='completed'&&
       (name==='postil/review'?check.conclusion==='success':['success','failure','neutral'].includes(check.conclusion));
   };
-  let watermark=Number((await read('SELECT COALESCE(MAX(v.id),0) AS id FROM reviews v JOIN repositories r ON r.id=v.repository_id WHERE r.github_repo_id=$1 AND v.pr_number=$2 AND v.head_sha=$3',[repoId,input.pr,input.head]))[0].id);
-  for(let attempt=1;attempt<=3;attempt++){
+  const respond=(state,details={})=>process.stdout.write(JSON.stringify({state,target:input.target,
+    version:input.version,hash:input.hash,repository:input.repository,pr:input.pr,head:input.head,...details}));
+  const watermark=input.watermark??Number((await read('SELECT COALESCE(MAX(v.id),0) AS id FROM reviews v JOIN repositories r ON r.id=v.repository_id WHERE r.github_repo_id=$1 AND v.pr_number=$2 AND v.head_sha=$3',[repoId,input.pr,input.head]))[0].id);
+  if(!Number.isSafeInteger(watermark)||watermark<0)throw Error('invalid watermark');
+  if(input.phase==='request'){
     await rerequest(token);
-    let completedAttempt=false;
-    while(Date.now()<end){
-      const rows=await observations(watermark);
-      if(rows.length>0){
-        if(rows.length===10)throw Error('ambiguous webhook attempts');
-        const allTerminal=rows.every(row=>['completed','failed','stale'].includes(row.status)&&row.finished);
-        if(allTerminal){
-          let targetObserved=false;
-          for(const row of rows){
-            if(row.status!=='completed'||!row.no_error||!row.cli_match)continue;
-            targetObserved=true;
-            if(await terminalCheck(row.advisory,'postil/review',row.public_id)&&
-               await terminalCheck(row.gate,'postil/gate',row.public_id)){
-              await db.end();
-              process.stdout.write(JSON.stringify({target:input.target,version:input.version,hash:input.hash,
-                repository:input.repository,pr:input.pr,head:input.head,reviewId:Number(row.id),
-                advisoryCheckRunId:Number(row.advisory),gateCheckRunId:Number(row.gate)}));
-              return;
-            }
-          }
-          if(!targetObserved){
-            watermark=Math.max(...rows.map(row=>Number(row.id)));
-            completedAttempt=true;
-            break;
-          }
+    await db.end();respond('waiting',{watermark});return;
+  }
+  const rows=await observations(watermark);
+  if(rows.length>0){
+    if(rows.length===10)throw Error('ambiguous webhook attempts');
+    const allTerminal=rows.every(row=>['completed','failed','stale'].includes(row.status)&&row.finished);
+    if(allTerminal){
+      let targetObserved=false;
+      for(const row of rows){
+        if(row.status!=='completed'||!row.no_error||!row.cli_match||!row.release_match)continue;
+        targetObserved=true;
+        if(await terminalCheck(row.advisory,'postil/review',row.public_id)&&
+           await terminalCheck(row.gate,'postil/gate',row.public_id)){
+          await db.end();
+          respond('accepted',{reviewId:Number(row.id),
+            advisoryCheckRunId:Number(row.advisory),gateCheckRunId:Number(row.gate)});
+          return;
         }
       }
-      await Bun.sleep(10000);
+      if(!targetObserved){
+        const nextWatermark=Math.max(...rows.map(row=>Number(row.id)));
+        await db.end();respond('retry',{watermark:nextWatermark});return;
+      }
     }
-    // A missing or incomplete matching review cannot authorize another request.
-    if(!completedAttempt)break;
   }
   await db.end();
-  throw Error('bounded hosted acceptance inconclusive');
+  respond('waiting',{watermark});
 })().catch(()=>{console.error('owned hosted acceptance inconclusive');process.exit(1)});`;
 
-function main() {
+type OwnedReviewInput = {
+  repository: unknown; pr: unknown; head: unknown; checkRun: unknown;
+  target: string | undefined; version: string | undefined; hash: string | undefined; deadline: number;
+};
+type ObservationInput = OwnedReviewInput & { phase: "request" | "observe"; watermark?: number };
+
+/** Short stateless console calls leave review waiting on the deployment runner. */
+export async function awaitOwnedHostedReview(
+  input: OwnedReviewInput,
+  invoke: (input: ObservationInput) => unknown | Promise<unknown>,
+  clock = { now: () => Date.now(), sleep: (ms: number) => Bun.sleep(ms) },
+): Promise<Record<string, unknown>> {
+  const end = Math.min(clock.now() + 9 * 60 * 1000, input.deadline * 1000 - 35 * 60 * 1000);
+  if (end - clock.now() < 8 * 60 * 1000) throw new Error("insufficient recovery budget");
+  let watermark: number | undefined;
+  let phase: ObservationInput["phase"] = "request";
+  let requests = 0;
+  while (clock.now() < end - 50_000) {
+    if (phase === "request" && ++requests > 3) break;
+    const receipt = await invoke({ ...input, phase, ...(watermark === undefined ? {} : { watermark }) }) as Record<string, unknown>;
+    if (clock.now() >= end) throw new Error("owned hosted acceptance deadline exceeded");
+    if (!receipt || receipt.target !== input.target || receipt.version !== input.version || receipt.hash !== input.hash ||
+        receipt.repository !== input.repository || receipt.pr !== input.pr || receipt.head !== input.head) {
+      throw new Error("owned hosted acceptance observation mismatch");
+    }
+    if (receipt.state === "accepted") {
+      if (phase !== "observe" || Number(receipt.reviewId) <= Number(watermark) || ![receipt.reviewId, receipt.advisoryCheckRunId, receipt.gateCheckRunId]
+        .every(value => Number.isSafeInteger(value) && Number(value) > 0)) throw new Error("invalid accepted observation");
+      return receipt;
+    }
+    if (!["waiting", "retry"].includes(String(receipt.state)) || !Number.isSafeInteger(receipt.watermark) ||
+        Number(receipt.watermark) < (watermark ?? 0) ||
+        (receipt.state === "retry" && (phase !== "observe" || Number(receipt.watermark) <= Number(watermark)))) {
+      throw new Error("invalid observation watermark");
+    }
+    watermark = Number(receipt.watermark);
+    // Missing or incomplete evidence can only be observed again, never rerun.
+    phase = receipt.state === "retry" ? "request" : "observe";
+    if (phase === "observe") await clock.sleep(Math.min(10_000, Math.max(0, end - clock.now() - 50_000)));
+  }
+  throw new Error("bounded hosted acceptance inconclusive");
+}
+
+async function main() {
   const required = ["ACCEPTANCE_CONTEXT", "FIRST_WORKER_ID", "TARGET_RELEASE_SHA", "POSTIL_CLI_VERSION",
     "POSTIL_CLI_HASH", "ROLLBACK_DEADLINE_EPOCH"];
   for (const name of required) if (!process.env[name]) throw new Error(`missing ${name}`);
@@ -137,11 +183,13 @@ function main() {
   };
   const machine = process.env.FIRST_WORKER_ID!;
   if (!/^[0-9a-f]+$/.test(machine)) throw new Error("invalid first worker ID");
-  const command = `bun -e '${remoteEvalProgram(remoteReviewProgram)}' ${Buffer.from(JSON.stringify(input)).toString("base64")}`;
-  const result = Bun.spawnSync(["flyctl", "machine", "exec", machine, command, "--app", "postil-web", "--timeout", "600"],
-    { stdout: "pipe", stderr: "pipe", timeout: 610_000 });
-  if (result.exitCode !== 0 || result.stdout.length > 4096) throw new Error("owned hosted acceptance inconclusive");
-  const receipt = JSON.parse(result.stdout.toString()) as Record<string, unknown>;
+  const receipt = await awaitOwnedHostedReview(input, observation => {
+    const command = `bun -e '${remoteEvalProgram(remoteReviewProgram)}' ${Buffer.from(JSON.stringify(observation)).toString("base64")}`;
+    const result = Bun.spawnSync(["flyctl", "machine", "exec", machine, command, "--app", "postil-web", "--timeout", "50"],
+      { stdout: "pipe", stderr: "pipe", timeout: 55_000 });
+    if (result.exitCode !== 0 || result.stdout.length > 4096) throw new Error("owned hosted acceptance inconclusive");
+    return JSON.parse(result.stdout.toString()) as Record<string, unknown>;
+  });
   if (receipt.target !== input.target || receipt.version !== input.version || receipt.hash !== input.hash ||
       receipt.repository !== input.repository || receipt.pr !== input.pr || receipt.head !== input.head ||
       !Number.isSafeInteger(receipt.reviewId) || !Number.isSafeInteger(receipt.advisoryCheckRunId) ||
@@ -152,6 +200,6 @@ function main() {
 }
 
 if (import.meta.main) {
-  try { main(); }
+  try { await main(); }
   catch { console.error("Owned hosted acceptance inconclusive; source peers remain unchanged."); process.exit(1); }
 }
