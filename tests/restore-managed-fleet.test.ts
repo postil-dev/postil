@@ -334,6 +334,10 @@ describe("durable managed fleet recovery", () => {
     expect(monitor.jobs["resolve-release-recovery"].if).toContain("needs.release-recovery.result == 'success'");
     expect(monitor.jobs["resolve-release-recovery"].if).not.toContain("outputs.clear");
     const steps = deploy.jobs.deploy.steps;
+    const rollback = steps.find((step: any) => step.id === "rollback");
+    expect(rollback.if).toContain("always()");
+    expect(rollback.if).toContain("steps.deploy.outcome == 'cancelled'");
+    expect(rollback.if).toContain("steps.activate.outcome == 'cancelled'");
     const upload = steps.find((step: any) => step.name === "Persist fleet recovery manifest before replacement");
     expect(upload.uses).toBe("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02");
     expect(upload.with.name).toContain("github.run_attempt");

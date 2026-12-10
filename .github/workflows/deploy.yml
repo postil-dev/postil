@@ -909,7 +909,7 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
       - name: Roll back an incomplete managed replacement
         id: rollback
-        if: ${{ always() && !cancelled() && steps.source-fleet.outcome == 'success' && steps.secret-contract.outcome == 'success' && steps.deploy.outputs.attempted == 'true' && (steps.deploy.outcome == 'failure' || steps.first-proof.outcome == 'failure' || steps.hosted-acceptance.outcome == 'failure' || steps.deploy-peers.outcome == 'failure' || steps.verify.outcome == 'failure' || steps.activate.outcome == 'failure') }}
+        if: ${{ always() && steps.source-fleet.outcome == 'success' && steps.secret-contract.outcome == 'success' && steps.deploy.outputs.attempted == 'true' && (steps.deploy.outcome == 'failure' || steps.deploy.outcome == 'cancelled' || steps.first-proof.outcome == 'failure' || steps.first-proof.outcome == 'cancelled' || steps.hosted-acceptance.outcome == 'failure' || steps.hosted-acceptance.outcome == 'cancelled' || steps.deploy-peers.outcome == 'failure' || steps.deploy-peers.outcome == 'cancelled' || steps.verify.outcome == 'failure' || steps.verify.outcome == 'cancelled' || steps.activate.outcome == 'failure' || steps.activate.outcome == 'cancelled') }}
         timeout-minutes: 10
         run: bun scripts/restore-managed-fleet.ts same-job
         env:
