@@ -120,6 +120,31 @@ function changed(state: State, ids: string[]) {
 }
 
 describe("durable managed fleet recovery", () => {
+  test("captures and verifies workers and monitor without configured health checks", async () => {
+    const machines = source();
+    for (const machine of machines.filter(item => item.config.metadata.fly_process_group !== "web"))
+      Reflect.deleteProperty(machine, "checks");
+    const manifest = captureManifest({ machines, secrets: structuredClone(secrets),
+      activeIds: machines.map(machine => machine.id), retainedIds: [], runId: 100,
+      attempt: 1, workflowHead: head, runtimeTarget: targetSha, sourceSha, sourceImage, targetImage });
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [] };
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("restored");
+    expect(state.calls.filter(call => call === "flyctl machine update")).toHaveLength(0);
+  });
+
+  test("capture rejects failed or malformed checks and web without checks", () => {
+    for (const [index, checks] of [[0, undefined], [0, [{ status: "critical" }]],
+      [2, [{ status: "critical" }]], [2, null], [4, {}]] as const) {
+      const machines = source();
+      if (checks === undefined) Reflect.deleteProperty(machines[index]!, "checks");
+      else Reflect.set(machines[index]!, "checks", checks);
+      expect(() => captureManifest({ machines, secrets: structuredClone(secrets),
+        activeIds: machines.map(machine => machine.id), retainedIds: [], runId: 100,
+        attempt: 1, workflowHead: head, runtimeTarget: targetSha, sourceSha, sourceImage, targetImage }))
+        .toThrow("source capture is not an admitted homogeneous fleet");
+    }
+  });
+
   test("manifest contains only closed metadata and hashes raw configuration", () => {
     const { manifest } = fixture();
     const output = JSON.stringify(manifest);
