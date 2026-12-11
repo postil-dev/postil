@@ -33,11 +33,16 @@ mock.module("@/lib/db", () => ({
   getPool: () => {
     throw new Error("getPool is not mocked for llm-config tests");
   },
+  getDiagnosticPool: () => {
+    throw new Error("getDiagnosticPool is not mocked for llm-config tests");
+  },
   closeDb: async () => undefined,
   schema,
 }));
 
+const realSeal = await import("@/lib/crypto/seal");
 mock.module("@/lib/crypto/seal", () => ({
+  ...realSeal,
   getSealingKey: () => Buffer.alloc(32),
   unseal: (sealed: Buffer) => sealed.toString("utf8"),
 }));

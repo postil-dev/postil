@@ -232,6 +232,26 @@ const successfulBody = JSON.stringify({
 });
 
 describe("durable large-review provider proxy", () => {
+  test("captures the exact inference request and failed provider output", async () => {
+    const provider = mockPinnedProvider({ secure: true, failures: 1 });
+    const captured: Array<{ kind: string; sequence: string; content: unknown }> = [];
+    const proxy = await startLargeReviewProviderProxy({
+      ...proxySeed("https://provider.example/v1"),
+      allowPrivateUpstream: false,
+      resolveHostname: async () => [{ address: "8.8.8.8", family: 4 }],
+      store: new MemoryAttemptStore(),
+      captureDiagnostic: (kind, sequence, content) => captured.push({ kind, sequence, content }),
+    });
+    try {
+      expect((await register(proxy)).status).toBe(204);
+      const response = await fetch(`${proxy.apiBase}/chat/completions`, { method: "POST", body: requestBody });
+      expect(response.status).toBe(502);
+      expect(captured.map((entry) => entry.kind)).toEqual(["provider_request", "provider_error"]);
+      expect(captured[0]!.content).toBe(requestBody);
+      expect((captured[1]!.content as { status: number }).status).toBe(502);
+      expect(provider.calls()).toBe(1);
+    } finally { proxy.close(); }
+  });
   test("uses the canonical OpenRouter metadata header", () => {
     const forwarded = canonicalOpenRouterRequestHeaders(
       new Headers({
@@ -670,6 +690,7 @@ describe("durable large-review provider proxy", () => {
 
   test("requires authenticated plan registration and uses the validated address set", async () => {
     const provider = mockPinnedProvider();
+    const captures: Array<{ kind: string; content: unknown }> = [];
     let resolutions = 0;
     const store = new MemoryAttemptStore();
     const proxy = await startLargeReviewProviderProxy({
@@ -679,6 +700,7 @@ describe("durable large-review provider proxy", () => {
         return ipv6FirstLoopback();
       },
       store,
+      captureDiagnostic: (kind, _sequence, content) => { captures.push({ kind, content }); },
     });
     const early = await fetch(`${proxy.apiBase}/chat/completions`, {
       method: "POST",
@@ -726,6 +748,10 @@ describe("durable large-review provider proxy", () => {
       expect(await response.text()).toBe(successfulBody);
     }
     expect(provider.calls()).toBe(3);
+    expect(captures.filter((item) => item.kind === "provider_request")).toHaveLength(3);
+    expect(captures.filter((item) => item.kind === "provider_response")).toHaveLength(3);
+    expect(captures.some((item) => JSON.stringify(item.content).includes("review batch 4"))).toBe(true);
+    expect(captures.some((item) => (item.content as { body?: string }).body === successfulBody)).toBe(true);
     expect(provider.addressSets).toEqual(Array(3).fill(await ipv6FirstLoopback()));
     expect(resolutions).toBe(1);
     expect(proxy.billingOutcome()).toBe("resumable");

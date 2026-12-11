@@ -9,6 +9,7 @@ import * as schema from "./schema";
 export type Database = NodePgDatabase<typeof schema>;
 
 let pool: Pool | undefined;
+let diagnosticPool: Pool | undefined;
 let database: Database | undefined;
 
 const DATABASE_CONNECT_TIMEOUT_MS = 2_000;
@@ -52,7 +53,27 @@ export function getPool(): Pool {
   return pool;
 }
 
+/** Archive writes cannot consume the review/webhook pool while waiting on consent. */
+export function getDiagnosticPool(): Pool {
+  getDb();
+  if (!diagnosticPool) {
+    const connection = new URL(requireEnv("DATABASE_URL"));
+    connection.searchParams.delete("options");
+    diagnosticPool = new Pool({
+      connectionString: connection.toString(),
+      max: 1,
+      connectionTimeoutMillis: 400,
+      options: "-c statement_timeout=750 -c lock_timeout=250",
+    });
+  }
+  return diagnosticPool;
+}
+
 export async function closeDb(): Promise<void> {
+  if (diagnosticPool) {
+    await diagnosticPool.end();
+    diagnosticPool = undefined;
+  }
   if (pool) {
     await pool.end();
     pool = undefined;

@@ -43,6 +43,47 @@ export const jobStatus = pgEnum("job_status", [
   "failed",
 ]);
 
+export const diagnosticArchiveConsents = pgTable("diagnostic_archive_consents", {
+  organizationId: bigint("organization_id", { mode: "number" }).primaryKey(),
+  githubOrganizationId: bigint("github_organization_id", { mode: "number" }).notNull(),
+  enabled: boolean("enabled").notNull().default(false),
+  generation: bigint("generation", { mode: "number" }).notNull().default(0),
+  retentionDays: integer("retention_days").notNull().default(90),
+  changedAt: timestamp("changed_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  check("diagnostic_archive_retention_days_check", sql`${table.retentionDays} BETWEEN 1 AND 365`),
+]);
+
+export const diagnosticArchiveArtifacts = pgTable("diagnostic_archive_artifacts", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  organizationId: bigint("organization_id", { mode: "number" }).notNull(),
+  githubOrganizationId: bigint("github_organization_id", { mode: "number" }).notNull(),
+  githubRepositoryId: bigint("github_repository_id", { mode: "number" }).notNull(),
+  reviewPublicId: uuid("review_public_id"),
+  reviewId: bigint("review_id", { mode: "number" }),
+  generation: bigint("generation", { mode: "number" }).notNull(),
+  kind: text("kind").notNull(),
+  sequence: text("sequence").notNull(),
+  ciphertext: bytea("ciphertext").notNull(),
+  capturedAt: timestamp("captured_at", { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, (table) => [
+  uniqueIndex("diagnostic_archive_artifacts_organization_id_generation_kind_sequence_unique")
+    .on(table.organizationId, table.generation, table.kind, table.sequence),
+  index("diagnostic_archive_expiry_idx").on(table.expiresAt, table.id),
+  index("diagnostic_archive_scope_idx").on(table.organizationId, table.reviewId, table.id),
+  check("diagnostic_archive_kind_check", sql`${table.kind} IN ('review_input', 'provider_request', 'provider_response', 'provider_error', 'partial_output', 'review_outcome', 'review_log', 'thread_reply')`),
+]);
+
+export const diagnosticArchiveFailures = pgTable("diagnostic_archive_failures", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  organizationId: bigint("organization_id", { mode: "number" }).notNull(),
+  reviewId: bigint("review_id", { mode: "number" }),
+  kind: text("kind").notNull(),
+  failureCode: text("failure_code").notNull(),
+  occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const findingApprovalRole = pgEnum("finding_approval_role", [
   "member",
   "admin",
