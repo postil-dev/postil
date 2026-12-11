@@ -386,6 +386,9 @@ printf '%s\n' "$*" >> "${delaysPath}"
     expect(workflow.jobs["canary-orphan-sweep"]!.if).toContain(
       `needs.deployment-trust.outputs.trusted == 'true' && ${optIn} == 'true' && `,
     );
+    // Every producer needs the durable recovery sweep; finalization stays unconditional.
+    expect(workflow.jobs["alert-stream"]!.if).toContain(`${optIn} == 'true'`);
+    expect(workflow.jobs["alert-stream-finalize"]!.if).not.toContain(optIn);
     // Jobs that exist on the released monitor stay independent of the opt-in.
     for (const name of ["smoke", "release-recovery", "notify", "resolve", "resolve-release-recovery"]) {
       expect(workflow.jobs[name]!.if).not.toContain(optIn);
