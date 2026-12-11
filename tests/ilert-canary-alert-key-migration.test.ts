@@ -14,7 +14,7 @@ const TEST_URL = process.env.POSTIL_TEST_DATABASE_URL;
 const describeDb = TEST_URL ? describe : describe.skip;
 
 describe("iLert canary alert key migration metadata", () => {
-  test("records the applied schema as the latest generated snapshot", async () => {
+  test("records the applied schema in the 0065 snapshot", async () => {
     const previousSnapshot = JSON.parse(
       await readFile(
         new URL("../drizzle/meta/0064_snapshot.json", import.meta.url),
@@ -73,7 +73,7 @@ describe("iLert canary alert key migration metadata", () => {
     expect(
       events.checkConstraints.ilert_alert_events_alert_key_check?.value,
     ).toContain('length("ilert_alert_events"."alert_key") BETWEEN 1 AND 512');
-    expect(journal.entries.at(-1)).toEqual({
+    expect(journal.entries[64]).toEqual({
       idx: 64,
       version: "7",
       when: 1796900000000,
@@ -162,7 +162,11 @@ describeDb("iLert canary alert key migration", () => {
     await client?.end();
     await pool?.end();
     if (adminClient) {
-      await adminClient.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+      if (process.env.POSTIL_KEEP_TEST_DATABASE === "1") {
+        console.error(`Preserved test database ${databaseName}`);
+      } else {
+        await adminClient.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+      }
       await adminClient.end();
     }
   });

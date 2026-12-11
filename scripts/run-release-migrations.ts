@@ -9,6 +9,7 @@ import {
   applyReviewedDiagnosticArchiveMigration,
   applyReviewedFeedbackControlMigration,
   applyReviewedIlertCanaryAlertKeyMigration,
+  applyReviewedJobAttemptReceiptsMigration,
   applyReviewedMonitoringDeliveryMigration,
   type ManagedReleaseMigrationIdentity,
   prepareCompatibleManagedRelease,
@@ -189,6 +190,7 @@ export async function prepareReviewedAdditiveMigration(
       { apply: applyReviewedFeedbackControlMigration, file: "0063_review_feedback_control.sql" },
       { apply: applyReviewedDiagnosticArchiveMigration, file: "0064_scoped_diagnostic_archive.sql" },
       { apply: applyReviewedIlertCanaryAlertKeyMigration, file: "0065_ilert_canary_alert_key.sql" },
+      { apply: applyReviewedJobAttemptReceiptsMigration, file: "0066_job_attempt_receipts.sql" },
     ].map((step, index, steps) => {
       const through = migrations.slice(0, migrations.length - (steps.length - 1 - index));
       return { ...step, through, identity: through.at(-1) };
@@ -211,6 +213,9 @@ export async function prepareReviewedAdditiveMigration(
     }
     if (applied[3] && !applied[2]) {
       throw new Error("reviewed alert key migration is missing its diagnostic archive predecessor");
+    }
+    if (applied[4] && !applied[3]) {
+      throw new Error("reviewed attempt receipts migration is missing its alert key predecessor");
     }
     // Journaled steps are complete. Only later steps apply in order, so a
     // retry never presents an already recorded migration to its predecessor.

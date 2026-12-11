@@ -349,7 +349,8 @@ describeDb("operational recovery through the worker and CLI", () => {
         expect(Number.isSafeInteger(reviewId)).toBe(true);
         const receipt = (await q.query("SELECT * FROM review_publication_receipts WHERE review_id=$1", [reviewId])).rows;
         expect(receipt).toHaveLength(1);
-        expect((await q.query("SELECT count(*)::int AS count FROM usage_events WHERE review_id=$1", [reviewId])).rows[0].count).toBe(0);
+        // Trusted completed usage settles once even while publication waits.
+        expect((await q.query("SELECT count(*)::int AS count FROM usage_events WHERE review_id=$1", [reviewId])).rows[0].count).toBe(1);
         const latest = feedback("New evidence while publication is deferred");
         await enqueueReviewJobOnce(q, latest);
         const retained = (await q.query("SELECT payload FROM jobs WHERE id=$1", [jobId])).rows[0].payload;
