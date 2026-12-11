@@ -92,12 +92,18 @@ export async function GET(request: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const dbMetrics = await collectDatabaseMetricsOrNull();
+  const [databaseProbe, dbMetrics] = await Promise.all([
+    databaseResultOrNull(() => getPool().query("SELECT 1")),
+    databaseResultOrNull(collectDatabaseMetrics),
+  ]);
 
   const lines: string[] = [
     "# HELP postil_database_up Database dependency reachability.",
     "# TYPE postil_database_up gauge",
-    `postil_database_up ${dbMetrics ? 1 : 0}`,
+    `postil_database_up ${databaseProbe ? 1 : 0}`,
+    "# HELP postil_database_metrics_collection_up Whether database operation metrics were collected successfully.",
+    "# TYPE postil_database_metrics_collection_up gauge",
+    `postil_database_metrics_collection_up ${dbMetrics ? 1 : 0}`,
   ];
 
   if (dbMetrics) {
@@ -318,15 +324,17 @@ function metricsToken(): string | undefined {
   return optionalEnv("METRICS_TOKEN") ?? optionalEnv("METRICS_API_KEY");
 }
 
-async function collectDatabaseMetricsOrNull(): Promise<DatabaseMetrics | null> {
+async function databaseResultOrNull<T>(operation: () => Promise<T>): Promise<T | null> {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      collectDatabaseMetrics().catch(() => null),
+      operation().catch(() => null),
       new Promise<null>((resolve) => {
         timeout = setTimeout(() => resolve(null), DATABASE_METRICS_TIMEOUT_MS);
       }),
     ]);
+  } catch {
+    return null;
   } finally {
     if (timeout) clearTimeout(timeout);
   }
