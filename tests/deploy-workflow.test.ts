@@ -177,6 +177,10 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
             if jq -e --arg id "$3" '.[] | select(.id == $id and (.state == "stopped" or .exec_unavailable == true))' "$RUNNER_TEMP/machines.json" >/dev/null; then
               return 1
             fi
+            if [[ "$4" == *'service_heartbeats'* ]]; then
+              jq -c --arg id "$3" '.[] | select(.id == $id) | {ready: true, release: .release}' "$RUNNER_TEMP/machines.json"
+              return 0
+            fi
             if [[ "$4" == *'POSTIL_REVIEW_FEEDBACK_ENABLED'* ]]; then
               if jq -e --arg id "$3" '.[] | select(.id == $id and .feedback_runtime_on == true)' "$RUNNER_TEMP/machines.json" >/dev/null; then
                 printf 'false'
