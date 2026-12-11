@@ -137,7 +137,7 @@ function releaseMachine(imageRef = targetImage) {
 }
 
 describe("durable managed fleet recovery", () => {
-  test.each(["ready", "wrong-process", "previous-boot", "stale", "restarted", "wrong-release"] as const)(
+  test.each(["ready", "next-heartbeat", "wrong-process", "previous-boot", "stale", "restarted", "wrong-release"] as const)(
     "the runtime readiness program rejects %s heartbeat evidence except the current live process", async scenario => {
       let emitted: any;
       const adapter: Adapter = { temporaryDirectory: "unused", pause: async () => {}, command: async argv => {
@@ -150,9 +150,11 @@ describe("durable managed fleet recovery", () => {
             i === 19 ? String(scenario === "restarted" && statReads++ > 0 ? 200 : 100) : "0").join(" ");
           throw Error("unexpected read");
         } };
+        let queries = 0;
         class Client {
           async connect() {} async end() {}
-          async query() { return { rows: [{ instance_id: scenario === "wrong-process" ? "fixture-other-10-uuid" : "fixture-host-10-uuid",
+          async query() { return { rows: [{ instance_id: scenario === "wrong-process" ||
+              (scenario === "next-heartbeat" && queries++ < 30) ? "fixture-other-10-uuid" : "fixture-host-10-uuid",
             observed_ms: Date.now() - (scenario === "previous-boot" ? 25_000 : scenario === "stale" ? 60_000 : 0),
             age: scenario === "stale" ? 60 : 0 }] }; }
         }
@@ -164,8 +166,8 @@ describe("durable managed fleet recovery", () => {
           { log: (text: string) => { emitted = JSON.parse(text); } }, { sleep: async () => {} });
         return JSON.stringify(emitted);
       } };
-      expect(await workerReady(adapter, source()[2]!, sourceSha)).toBe(scenario === "ready");
-      expect(emitted.ready).toBe(scenario === "ready");
+      expect(await workerReady(adapter, source()[2]!, sourceSha)).toBe(scenario === "ready" || scenario === "next-heartbeat");
+      expect(emitted.ready).toBe(scenario === "ready" || scenario === "next-heartbeat");
     });
 
   test.each([same, independent])("%s preserves the working worker when its replacement never becomes ready", async caller => {
