@@ -298,7 +298,7 @@ describeDb("operational recovery through the worker and CLI", () => {
       const review = (await q.query("SELECT id,status,advisory_check_run_id,gate_check_run_id FROM reviews WHERE repository_id=$1 AND pr_number=$2", [repositoryId, prNumber])).rows[0];
       expect(review.status).toBe("stale");
       const advisory = github.events.filter((event) => event.type === "check-completed" && event.id === Number(review.advisory_check_run_id));
-      expect(advisory.map((event) => event.type === "check-completed" && event.conclusion)).toEqual(["neutral", "failure", "neutral", "neutral"]);
+      expect(advisory.map((event) => event.type === "check-completed" && event.conclusion)).toEqual(["neutral", "failure", "neutral"]);
       const gate = github.events.filter((event) => event.type === "check-completed" && event.id === Number(review.gate_check_run_id));
       expect(gate.at(-1)).toMatchObject({ conclusion: "neutral" });
       expect((await q.query("SELECT status,actual_micros::int AS cost FROM hosted_usage_reservations WHERE review_id=$1", [review.id])).rows).toEqual([{ status: "reconciled", cost: calculateUsageCostMicrosForModel(model, 10, 5) }]);

@@ -1449,6 +1449,7 @@ export async function runReviewJob(
   let cliStarted = false;
   let completionStaged = false;
   let publicationIncomplete = false;
+  let staleChecksSettled = false;
   let coverageCapacity: Parameters<typeof failCheckRuns>[10];
   let trustedReceiptUsage: ReviewCompletionInput["usage"] | undefined;
   let trustedUsageAccountingComplete = false;
@@ -2041,7 +2042,7 @@ export async function runReviewJob(
         .where(
           and(eq(schema.reviews.id, reviewId), eq(schema.reviews.status, "running")),
         );
-      await neutralizeSupersededCheckRuns(
+      staleChecksSettled = await neutralizeSupersededCheckRuns(
         token,
         payload.repoFullName,
         advisoryCheckRunId ?? null,
@@ -2175,7 +2176,7 @@ export async function runReviewJob(
             usageAccountingComplete: trustedUsageAccountingComplete,
           });
         }
-        await neutralizeSupersededCheckRuns(
+        staleChecksSettled = await neutralizeSupersededCheckRuns(
           token,
           payload.repoFullName,
           advisoryCheckRunId ?? null,
@@ -2339,7 +2340,7 @@ export async function runReviewJob(
       const terminal = (await db.select({ status: schema.reviews.status })
         .from(schema.reviews).where(eq(schema.reviews.id, reviewId)).limit(1))[0];
       if (terminal?.status === "stale") {
-        await neutralizeSupersededCheckRuns(
+        staleChecksSettled = await neutralizeSupersededCheckRuns(
           token,
           payload.repoFullName,
           advisoryCheckRunId ?? null,
@@ -2387,6 +2388,7 @@ export async function runReviewJob(
         reviewId, repoFullName: payload.repoFullName, token, gateEnabled,
         advisoryCheckRunId, gateCheckRunId, detailsUrl,
         expectedChecks: expectedFailureCheckRuns(publicationIncomplete),
+        staleChecksSettled,
         coverageCapacity,
         completedProxy: largeReviewProxy,
         hostedSpend: trustedReceiptUsage ? {
@@ -2429,6 +2431,7 @@ async function finalizeReviewAttempt(db: Database, input: {
   orgId?: number | null;
   gateEnabled?: boolean;
   expectedChecks?: Parameters<typeof failCheckRuns>[8];
+  staleChecksSettled?: boolean;
   coverageCapacity?: Parameters<typeof failCheckRuns>[10];
   completedProxy?: Pick<LargeReviewProviderProxy, "discardCompletedRun">;
   hostedSpend?: Parameters<typeof settleFailedHostedReviewAttempt>[1];
@@ -2447,9 +2450,11 @@ async function finalizeReviewAttempt(db: Database, input: {
           : await getInstallationToken(input.installationId));
         if (token) {
           if (terminal.status === "stale") {
-            await neutralizeSupersededCheckRuns(token, input.repoFullName,
-              input.advisoryCheckRunId ?? null, input.gateCheckRunId ?? null,
-              "superseded by a newer review", input.detailsUrl);
+            if (!input.staleChecksSettled) {
+              await neutralizeSupersededCheckRuns(token, input.repoFullName,
+                input.advisoryCheckRunId ?? null, input.gateCheckRunId ?? null,
+                "superseded by a newer review", input.detailsUrl);
+            }
           } else {
             await failCheckRuns(token, input.repoFullName, input.advisoryCheckRunId,
               input.gateCheckRunId, terminal.errorMessage ?? "review did not complete",
@@ -2566,7 +2571,8 @@ async function neutralizeSupersededCheckRuns(
   gateCheckRunId: number | null,
   message: string,
   detailsUrl?: string,
-): Promise<void> {
+): Promise<boolean> {
+  let settled = true;
   for (const checkRunId of [gateCheckRunId, advisoryCheckRunId]) {
     if (checkRunId == null) continue;
     await completeCheckRun(
@@ -2578,12 +2584,14 @@ async function neutralizeSupersededCheckRuns(
       message,
       undefined,
       detailsUrl,
-    ).catch((err) =>
+    ).catch((err) => {
+      settled = false;
       console.error(
         `failed to complete superseded check-run ${checkRunId}: ${redactSecrets(err, [token])}`,
-      ),
-    );
+      );
+    });
   }
+  return settled;
 }
 
 export async function completeHostedInferenceDisabledCheckRuns(
