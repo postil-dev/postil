@@ -50,6 +50,17 @@ function mixedFleet() {
   }
   return machines;
 }
+function withReleaseMachine(machines = fleet(), image = targetImage) {
+  const release = structuredClone(machines[0]!);
+  release.id = "f0";
+  release.state = "stopped";
+  release.host_status = "";
+  release.image_ref.digest = image.split("@")[1]!;
+  release.config.image = image;
+  release.config.metadata.fly_process_group = "fly_app_release_command";
+  release.config.mounts = [];
+  return [...machines, release];
+}
 
 function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = id === "verify" ? deployedSecrets : stagedSecrets,
   afterExecSecrets?: typeof secretMetadata, statusMachines = machines, afterUpdateMachines?: ReturnType<typeof fleet>, deadlineEnvironment: Record<string, string> = {}, sourceSecrets = stagedSecrets) {
@@ -227,6 +238,49 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
 }
 
 describe("managed deployment contract", () => {
+  test("admits an owned stopped release command through source and rollout selection", () => {
+    const observed = withReleaseMachine();
+    for (const id of ["source-fleet", "feedback-preflight", "deploy"]) {
+      const result = runStep(id, observed, fleet(), stagedSecrets, undefined, observed, undefined,
+        { TARGET_IMAGE: targetImage });
+      expect(result.code, `${id}: ${result.error}`).toBe(0);
+      expect(result.machines[5]?.id).toBe("f0");
+      expect(result.machines[5]?.state).toBe("stopped");
+    }
+    const mixed = withReleaseMachine(mixedFleet());
+    const first = runStep("first-proof", mixed, fleet(), stagedSecrets, undefined, mixed, undefined,
+      { TARGET_IMAGE: targetImage });
+    expect(first.code, first.error).toBe(0);
+  });
+
+  test("a release command requires an admitted image even before the target is built", () => {
+    const sourceSidecar = withReleaseMachine(fleet(), sourceImage);
+    expect(runStep("source-fleet", sourceSidecar, fleet(), stagedSecrets, undefined, sourceSidecar).code).toBe(0);
+    const targetSidecar = withReleaseMachine();
+    const result = runStep("source-fleet", targetSidecar, fleet(), stagedSecrets, undefined, targetSidecar);
+    expect(result.code).not.toBe(0);
+    expect(result.updates).toBe("");
+  });
+
+  test.each(["serving", "unknown-image", "started", "mount", "service", "duplicate", "second"] as const)(
+    "rejects a %s extra machine at source admission", invalid => {
+      const observed = withReleaseMachine();
+      const extra = observed[5]!;
+      if (invalid === "serving") extra.config.metadata.fly_process_group = "web";
+      if (invalid === "unknown-image") {
+        extra.image_ref.digest = `sha256:${"f".repeat(64)}`;
+        extra.config.image = `registry.fly.io/postil-web@${extra.image_ref.digest}`;
+      }
+      if (invalid === "started") extra.state = "started";
+      if (invalid === "mount") extra.config.mounts = [{ path: "/tmp", volume: "vol_extra" }];
+      if (invalid === "service") Reflect.set(extra.config, "services", [{ internal_port: 8080 }]);
+      if (invalid === "duplicate") extra.id = "a0";
+      if (invalid === "second") observed.push({ ...structuredClone(extra), id: "f1" });
+      const result = runStep("source-fleet", observed, fleet(), stagedSecrets, undefined, observed, undefined,
+        { TARGET_IMAGE: targetImage });
+      expect(result.code).not.toBe(0);
+      expect(result.updates).toBe("");
+    });
   test("a built target is bound to one immutable digest before manifest upload and replacement", () => {
     const ids = steps.map(step => step.id);
     expect(ids.indexOf("build-target")).toBeLessThan(ids.indexOf("deploy"));

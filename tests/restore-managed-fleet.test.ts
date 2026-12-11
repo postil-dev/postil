@@ -118,8 +118,64 @@ function changed(state: State, ids: string[]) {
     machine.release = targetSha;
   }
 }
+function releaseMachine(imageRef = targetImage) {
+  const machine = structuredClone(source()[0]!);
+  machine.id = "f0";
+  machine.state = "stopped";
+  machine.host_status = "";
+  machine.config.metadata.fly_process_group = "fly_app_release_command";
+  machine.config.mounts = [];
+  machine.config.image = imageRef;
+  machine.image_ref.digest = imageRef.split("@")[1]!;
+  return machine;
+}
 
 describe("durable managed fleet recovery", () => {
+  test("source capture excludes an admitted release command from the immutable manifest", () => {
+    for (const admittedImage of [sourceImage, targetImage]) {
+      const machines = [...source(), releaseMachine(admittedImage)];
+      const manifest = captureManifest({ machines, secrets: structuredClone(secrets),
+        activeIds: machines.slice(0, 5).map(machine => machine.id), retainedIds: [], runId: 100,
+        attempt: 1, workflowHead: head, runtimeTarget: targetSha, sourceSha, sourceImage, targetImage });
+      expect(manifest.active.map(machine => machine.id)).toEqual(["a0", "a1", "a2", "a3", "a4"]);
+      expect(manifest.active.some(machine => machine.id === "f0")).toBe(false);
+      expect(manifest.retained).toEqual([]);
+    }
+  });
+
+  test("preserves an owned stopped release command during partial and source-restored recovery", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [], updateIds: [] };
+    state.machines.push(releaseMachine());
+    changed(state, ["a0"]);
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("restored");
+    expect(state.updateIds).toEqual(["a0"]);
+    expect(state.machines[5]).toEqual(releaseMachine());
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("restored");
+    expect(state.updateIds).toEqual(["a0"]);
+  });
+
+  test.each(["serving", "unknown-image", "started", "mount", "service", "duplicate", "second", "source-identity"] as const)(
+    "rejects %s extra machine before recovery changes the fleet", async invalid => {
+      const { machines, manifest } = fixture();
+      const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [] };
+      const extra = releaseMachine();
+      if (invalid === "serving") extra.config.metadata.fly_process_group = "web";
+      if (invalid === "unknown-image") {
+        extra.image_ref.digest = `sha256:${"f".repeat(64)}`;
+        extra.config.image = `registry.fly.io/postil-web@${extra.image_ref.digest}`;
+      }
+      if (invalid === "started") extra.state = "started";
+      if (invalid === "mount") extra.config.mounts = [{ path: "/tmp", volume: "vol_extra" }];
+      if (invalid === "service") Reflect.set(extra.config, "services", [{ internal_port: 8080 }]);
+      if (invalid === "duplicate") extra.id = "a0";
+      if (invalid === "source-identity") state.machines[1]!.region = "other";
+      state.machines.push(extra);
+      if (invalid === "second") state.machines.push({ ...releaseMachine(), id: "f1" });
+      changed(state, ["a0"]);
+      await expect(restore(fake(state), manifest, independent)).rejects.toThrow();
+      expect(state.calls).not.toContain("flyctl machine update");
+    });
   test("captures and verifies workers and monitor without configured health checks", async () => {
     const machines = source();
     for (const machine of machines.filter(item => item.config.metadata.fly_process_group !== "web"))
