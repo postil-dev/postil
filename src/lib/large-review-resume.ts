@@ -1139,6 +1139,7 @@ export async function startLargeReviewProviderProxy(input: {
   runContext: LargeReviewRunContext;
   store: LargeReviewAttemptStore;
   operatorLog?: (diagnostic: LargeReviewProviderDiagnostic) => void;
+  captureDiagnostic?: (kind: "provider_request" | "provider_response" | "provider_error" | "partial_output", sequence: string, content: unknown) => void;
 }): Promise<LargeReviewProviderProxy> {
   const token = randomUUID();
   const planToken = randomUUID();
@@ -1278,9 +1279,12 @@ export async function startLargeReviewProviderProxy(input: {
       const { requestSha256, batchIdentity, model } = requestIdentity;
       const attempt = (attempts.get(requestSha256) ?? 0) + 1;
       attempts.set(requestSha256, attempt);
+      input.captureDiagnostic?.("provider_request", `${requestSha256}:${attempt}`, new TextDecoder().decode(bytes));
       const attemptInput = { runKey, requestSha256, batchIdentity, attempt, model };
       const claim = await input.store.claimAttempt(attemptInput);
       if (claim.kind === "replay") {
+        input.captureDiagnostic?.("provider_response", `${requestSha256}:${attempt}`,
+          { status: claim.response.status, body: claim.response.body, replayed: true });
         cachedResponses += 1;
         return new Response(claim.response.body, {
           status: claim.response.status,
@@ -1305,6 +1309,11 @@ export async function startLargeReviewProviderProxy(input: {
       const forwarded = await forward();
       const response = forwarded.response;
       const body = await response.text();
+      input.captureDiagnostic?.(response.ok ? "provider_response" : "provider_error",
+        `${requestSha256}:${attempt}`, { status: response.status, body });
+      if (response.ok && !hasReplayableAssistantContent(body, input.apiFormat)) {
+        input.captureDiagnostic?.("partial_output", `${requestSha256}:${attempt}`, body);
+      }
       if (forwarded.source === "gateway") {
         emitDiagnostic({
           event: "postil.large_review.provider_failure",

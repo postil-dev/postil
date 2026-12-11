@@ -104,6 +104,7 @@ mock.module("@/lib/server-observability", () => ({
 mock.module("@/lib/db", () => ({
   getDb: () => ({}),
   getPool: () => ({ query: async () => ({ rows: [], rowCount: 0 }) }),
+  getDiagnosticPool: () => ({ query: async () => ({ rows: [], rowCount: 0 }) }),
   schema: {},
 }));
 

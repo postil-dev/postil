@@ -9,6 +9,7 @@ import {
   installationRemovedNotification,
 } from "@/lib/customer-notifications";
 import { getDb, getPool, schema, type Database } from "@/lib/db";
+import { captureDiagnosticBestEffort } from "@/lib/diagnostic-archive";
 import { requireEnv } from "@/lib/env";
 import { getInstallationToken } from "@/lib/github/app-auth";
 import { loadLiveApprovalActor } from "@/lib/github/approval-actor";
@@ -1069,6 +1070,7 @@ async function recordFindingFeedbackReply(
   payload: CommentEventPayload,
   body: string,
   sourceDeliveryId: string,
+  authority: { sourceOrgId: number; githubRepoId: number },
 ): Promise<void> {
   const comment = payload.comment;
   const actor = comment?.user;
@@ -1111,6 +1113,9 @@ async function recordFindingFeedbackReply(
     observedAt,
     sourceDeliveryId,
   });
+  void captureDiagnosticBestEffort({ organizationId: authority.sourceOrgId,
+    githubRepositoryId: authority.githubRepoId }, "thread_reply",
+    `github:${githubCommentId}`, { body, githubCommentId, findingPublicationId });
 }
 
 async function handleIssueComment(
@@ -1320,6 +1325,7 @@ async function handleReviewComment(
         payload,
         body,
         sourceDeliveryId,
+        authority,
       );
       return;
     }
