@@ -1,17 +1,17 @@
 import {expect, test} from "bun:test";
 import {randomBytes} from "node:crypto";
 
-function probe(error: string, succeeds = false) {
+function probe(error: string, succeeds = false, stdoutError = false) {
   return Bun.spawnSync(["bash", "-c", `
     source scripts/probe-managed-runtime.sh
     sleep() { :; }
     flyctl() {
-      printf '%s' "$FIXTURE_ERROR" >&2
+      if [[ "$FIXTURE_STDOUT_ERROR" == 1 ]]; then printf '%s' "$FIXTURE_ERROR"; else printf '%s' "$FIXTURE_ERROR" >&2; fi
       if [[ "$FIXTURE_SUCCESS" == 1 ]]; then printf 'true'; return 0; fi
       return 1
     }
     probe_managed_runtime a1 read-only-probe
-  `], {env: {...process.env, FIXTURE_ERROR: error, FIXTURE_SUCCESS: succeeds ? "1" : "0"},
+  `], {env: {...process.env, FIXTURE_ERROR: error, FIXTURE_SUCCESS: succeeds ? "1" : "0", FIXTURE_STDOUT_ERROR: stdoutError ? "1" : "0"},
     stdout: "pipe", stderr: "pipe"});
 }
 
@@ -40,4 +40,15 @@ test("successful runtime output stays exact and normal diagnostics are silent", 
   expect(result.exitCode).toBe(0);
   expect(result.stdout.toString()).toBe("true");
   expect(result.stderr.toString()).toBe("");
+});
+
+test("failed stdout is classified without exposing provider payloads", () => {
+  const sensitive = randomBytes(32).toString("hex");
+  const result = probe(`Error: invalid JSON response from agent ${sensitive}`, false, true);
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout.toString()).toBe("");
+  const diagnostics = result.stderr.toString();
+  expect(diagnostics).toContain("Runtime probe diagnostic terms: agent invalid json response.");
+  expect(diagnostics).not.toContain(sensitive);
+  expect(diagnostics).not.toContain("Error:");
 });

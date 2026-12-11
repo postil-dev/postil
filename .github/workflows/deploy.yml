@@ -3,6 +3,11 @@ name: deploy
 on:
   workflow_dispatch:
     inputs:
+      runtime_diagnostics_only:
+        description: Read runtime configuration without building or replacing machines
+        required: false
+        default: false
+        type: boolean
       machine_ids:
         description: JSON array of the five approved postil-web Machine IDs
         required: true
@@ -48,6 +53,59 @@ permissions:
   actions: read
 
 jobs:
+  runtime-diagnostics:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_diagnostics_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      APPROVED_MACHINE_IDS: ${{ inputs.machine_ids }}
+      RETAINED_MACHINE_IDS: ${{ inputs.retained_machine_ids }}
+      ROLLBACK_SOURCE_IMAGE: ${{ inputs.rollback_source_image }}
+      TARGET_IMAGE: ""
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+      - name: Install checksum-pinned flyctl
+        env:
+          FLYCTL_VERSION: 0.4.71
+          FLYCTL_LINUX_X86_64_SHA256: a782dceed173d215c000ab94e2b08623c22267edff6d90ebe3010b3f9b671dc2
+        run: |
+          set -euo pipefail
+          archive="flyctl_${FLYCTL_VERSION}_Linux_x86_64.tar.gz"
+          curl --fail --location --silent --show-error --max-time 120 \
+            --output "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/superfly/flyctl/releases/download/v${FLYCTL_VERSION}/${archive}"
+          printf '%s  %s\n' "${FLYCTL_LINUX_X86_64_SHA256}" "${RUNNER_TEMP}/${archive}" \
+            | sha256sum --check --strict
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}" flyctl
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+      - name: Read feedback configuration on the approved fleet
+        id: runtime-diagnostics
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          source scripts/probe-managed-runtime.sh
+          source scripts/select-deploy-machines.sh
+          machines=$(read_deploy_machines active)
+          if ! jq -e --arg image "${ROLLBACK_SOURCE_IMAGE}" 'all(.[];
+            .state == "started" and
+            (.image_ref.registry + "/" + .image_ref.repository + "@" + .image_ref.digest) == $image
+          )' <<<"${machines}" >/dev/null; then
+            echo "::error::Diagnostic fleet does not match the approved source image."
+            exit 1
+          fi
+          mapfile -t machine_ids < <(jq -r '.[].id' <<<"${machines}")
+          for id in "${machine_ids[@]}"; do
+            printf 'Reading feedback runtime on managed machine %s.\n' "${id}"
+            if ! feedback_off=$(probe_managed_runtime "${id}" \
+              "bun -e 'process.stdout.write(process.env.POSTIL_REVIEW_FEEDBACK_ENABLED === \"0\" ? \"true\" : \"false\")'") || [[ "${feedback_off}" != "true" ]]; then
+              echo "::error::A managed machine did not prove feedback runtime is off."
+              exit 1
+            fi
+          done
+          echo "Read-only feedback runtime diagnostics passed on the approved fleet."
   deploy:
     runs-on: ubuntu-latest
     env:
@@ -62,7 +120,7 @@ jobs:
       TARGET_IMAGE: ${{ inputs.target_image }}
       ACCEPTANCE_CONTEXT: ${{ inputs.acceptance }}
     # Manual admission remains governed by the configured release switch.
-    if: vars.FLY_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch'
+    if: vars.FLY_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && !inputs.runtime_diagnostics_only
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -831,6 +889,7 @@ jobs:
              .config.metadata.fly_process_group == "monitor")
           ) | .id' <<<"${machines}")
           for id in "${machine_ids[@]}"; do
+            printf 'Verifying feedback runtime on managed machine %s.\n' "${id}"
             if ! feedback_off=$(probe_managed_runtime "${id}" \
               "bun -e 'process.stdout.write(process.env.POSTIL_REVIEW_FEEDBACK_ENABLED === \"0\" ? \"true\" : \"false\")'") || [[ "${feedback_off}" != "true" ]]; then
               echo "::error::A target machine did not prove feedback runtime is off."
