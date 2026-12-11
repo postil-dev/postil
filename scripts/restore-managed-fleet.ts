@@ -50,6 +50,24 @@ function fingerprint(machine: Machine): string { return digest(normalizedConfig(
 function image(machine: Machine): string {
   return `${machine.image_ref.registry}/${machine.image_ref.repository}@${machine.image_ref.digest}`;
 }
+function admittedReleaseMachine(machine: Machine, sourceImage: string, targetImage: string): boolean {
+  const observedImage = image(machine);
+  return machine.state === "stopped" &&
+    machine.config.metadata.fly_process_group === "fly_app_release_command" &&
+    machine.config.metadata.fly_platform_version === "v2" &&
+    (observedImage === sourceImage || observedImage === targetImage) &&
+    (machine.config.image === undefined || machine.config.image === observedImage) &&
+    (machine.config.mounts === undefined || (Array.isArray(machine.config.mounts) && machine.config.mounts.length === 0)) &&
+    (machine.config.services === undefined || (Array.isArray(machine.config.services) && machine.config.services.length === 0));
+}
+function admittedMembership(machines: Machine[], activeIds: string[], retainedIds: string[], sourceImage: string, targetImage: string): boolean {
+  const known = [...activeIds, ...retainedIds];
+  const ids = machines.map(machine => machine.id);
+  const extra = machines.filter(machine => !known.includes(machine.id));
+  return new Set(known).size === known.length && new Set(ids).size === ids.length &&
+    known.every(id => ids.includes(id)) && extra.length <= 1 &&
+    extra.every(machine => admittedReleaseMachine(machine, sourceImage, targetImage));
+}
 function healthy(machine: Machine): boolean {
   const group = machine.config.metadata.fly_process_group;
   // Fly omits checks for process groups without a configured service check.
@@ -86,9 +104,8 @@ function retainedProjection(machines: Machine[], retained: string[]): unknown {
   })).sort((a, b) => a.id.localeCompare(b.id));
 }
 function validateFleet(machines: Machine[], manifest: Manifest): Machine[] {
-  const ids = machines.map(machine => machine.id);
-  if (new Set(ids).size !== ids.length ||
-      canonical([...ids].sort()) !== canonical([...manifest.active.map(m => m.id), ...manifest.retained].sort()))
+  if (!admittedMembership(machines, manifest.active.map(m => m.id), manifest.retained,
+      manifest.sourceImage, manifest.targetImage))
     fail("fleet membership changed");
   const active = machines.filter(machine => manifest.active.some(member => member.id === machine.id));
   selectPhases(active);
@@ -125,7 +142,7 @@ export function captureManifest(input: {
   const active = machines.filter(machine => input.activeIds.includes(machine.id));
   const retained = machines.filter(machine => input.retainedIds.includes(machine.id));
   selectPhases(active);
-  if (new Set([...input.activeIds, ...input.retainedIds]).size !== machines.length ||
+  if (!admittedMembership(machines, input.activeIds, input.retainedIds, input.sourceImage, input.targetImage) ||
       active.length !== 5 || retained.length !== input.retainedIds.length ||
       !Number.isSafeInteger(input.runId) || input.runId <= 0 || !Number.isSafeInteger(input.attempt) || input.attempt <= 0 ||
       !shaPattern.test(input.workflowHead) || !shaPattern.test(input.runtimeTarget) || !shaPattern.test(input.sourceSha) ||

@@ -5,19 +5,28 @@ read_deploy_machines() {
   local mode="${1:-verify}" machines retained expected digest baseline
   machines=$(flyctl machine list --app postil-web --json) || return 1
   retained="${RETAINED_MACHINE_IDS:-[]}"
-  if ! jq -e --arg approved "${APPROVED_MACHINE_IDS}" --arg retained "$retained" --arg mode "$mode" '
+  if ! jq -e --arg approved "${APPROVED_MACHINE_IDS}" --arg retained "$retained" --arg mode "$mode" \
+      --arg source "${ROLLBACK_SOURCE_IMAGE}" --arg target "${TARGET_IMAGE:-}" '
     ($approved | fromjson) as $active |
     ($retained | fromjson) as $held |
+    ($active + $held) as $known |
     def ids: type == "array" and all(.[]; type == "string" and test("^[0-9a-f]+$")) and (unique | length) == length;
+    def image: .image_ref.registry + "/" + .image_ref.repository + "@" + .image_ref.digest;
     ($active | ids and length == 5) and ($held | ids) and
-    (($active + $held | unique | length) == ($active + $held | length)) and
+    ($known | ids) and
     (type == "array") and
+    ([.[].id] | ids) and
+    ([.[] | select(.id as $id | $known | index($id) != null) | .id] | sort) == ($known | sort) and
+    ([.[] | select(.id as $id | $known | index($id) == null)] | length) <= 1 and
+    all(.[] | select(.id as $id | $known | index($id) == null);
+      .state == "stopped" and .config.metadata.fly_platform_version == "v2" and
+      .config.metadata.fly_process_group == "fly_app_release_command" and
+      (image == $source or image == $target) and
+      (.config.image == null or .config.image == image) and
+      ((.config.mounts // []) == []) and ((.config.services // []) == [])) and
     (if $mode == "rollback" or $mode == "active" then
-      ([.[].id] | unique | length) == length and
-      all(.[]; .id as $id | ($active + $held) | index($id) != null) and
       ([.[] | select(.id as $id | $active | index($id)) | .id] | sort) == ($active | sort)
-    else ([.[].id] | sort) == (($active + $held) | sort) and
-    all(.[] | select(.id as $id | $held | index($id));
+    else all(.[] | select(.id as $id | $held | index($id));
       .state == "stopped" and .config.metadata.fly_platform_version == "v2" and
       .config.metadata.fly_process_group == "worker") end)
   ' <<<"$machines" >/dev/null; then
