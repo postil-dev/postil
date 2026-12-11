@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 const TOKEN = "metrics-route-test-token";
 
 let queryShouldThrow = false;
+let collectionShouldThrow = false;
+let collectionShouldStall = false;
 let privateMonitorHeartbeatAge = "42";
 let privateMonitorCollectionAge = "35";
 let privateMonitorHeartbeatDeliveryAge = "30";
@@ -16,6 +18,11 @@ mock.module("@/lib/db", () => ({
       query: async (text: string) => {
         queryCalls += 1;
         if (queryShouldThrow) throw new Error("database unavailable");
+        if (text.trim() === "SELECT 1") return { rows: [{ "?column?": 1 }] };
+        if (text.includes("pg_database_size(current_database())")) {
+          if (collectionShouldThrow) throw new Error("ancillary metrics query failed");
+          if (collectionShouldStall) return new Promise(() => {});
+        }
         return queryResponse(text);
       },
     };
@@ -27,6 +34,8 @@ const { GET } = await import("@/app/api/metrics/route");
 beforeEach(() => {
   process.env.METRICS_TOKEN = TOKEN;
   queryShouldThrow = false;
+  collectionShouldThrow = false;
+  collectionShouldStall = false;
   privateMonitorHeartbeatAge = "42";
   privateMonitorCollectionAge = "35";
   privateMonitorHeartbeatDeliveryAge = "30";
@@ -264,7 +273,7 @@ describe("/api/metrics", () => {
     expect(text).toContain(
       "# TYPE postil_database_up gauge\npostil_database_up 1\n",
     );
-    expect(getPoolCalls).toBe(1);
+    expect(getPoolCalls).toBe(2);
   });
 
   test("emits activity and operations metrics when the DB is reachable", async () => {
@@ -278,6 +287,7 @@ describe("/api/metrics", () => {
     expect(text).toContain(
       "# TYPE postil_database_up gauge\npostil_database_up 1\n",
     );
+    expect(text).toContain("postil_database_metrics_collection_up 1\n");
     expect(text).toContain("postil_database_size_bytes 123456");
     expect(text).toContain("postil_sessions_active 2");
     expect(text).toContain("postil_private_monitor_heartbeat_age_seconds 42");
@@ -377,8 +387,8 @@ describe("/api/metrics", () => {
     expect(text).toContain(
       'postil_review_incidents_30m{category="failed_job"} 6',
     );
-    expect(getPoolCalls).toBe(1);
-    expect(queryCalls).toBe(13);
+    expect(getPoolCalls).toBe(2);
+    expect(queryCalls).toBe(14);
   });
 
   test("emits an explicit unhealthy sentinel when the private monitor heartbeat is absent", async () => {
@@ -404,6 +414,30 @@ describe("/api/metrics", () => {
     expect(text).toContain("postil_monitor_heartbeat_delivery_fresh 0");
   });
 
+  test("distinguishes ancillary query failure from database reachability", async () => {
+    collectionShouldThrow = true;
+
+    const response = await GET(metricsRequest());
+    const text = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(text).toContain("postil_database_up 1\n");
+    expect(text).toContain("postil_database_metrics_collection_up 0\n");
+    expect(text).not.toContain("postil_queue_depth");
+  });
+
+  test("reports collection timeout without claiming database downtime", async () => {
+    collectionShouldStall = true;
+
+    const response = await GET(metricsRequest());
+    const text = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(text).toContain("postil_database_up 1\n");
+    expect(text).toContain("postil_database_metrics_collection_up 0\n");
+    expect(text).not.toContain("postil_queue_depth");
+  });
+
   test("keeps the scrape successful and reports database down when DB access fails", async () => {
     queryShouldThrow = true;
 
@@ -416,7 +450,8 @@ describe("/api/metrics", () => {
     );
     expect(text).not.toContain("postil_database_size_bytes");
     expect(text).not.toContain("postil_queue_depth");
-    expect(getPoolCalls).toBe(1);
-    expect(queryCalls).toBe(13);
+    expect(text).toContain("postil_database_metrics_collection_up 0\n");
+    expect(getPoolCalls).toBe(2);
+    expect(queryCalls).toBe(14);
   });
 });

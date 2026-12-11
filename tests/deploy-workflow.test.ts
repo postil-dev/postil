@@ -80,7 +80,8 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
     writeFileSync(join(directory, "status-machines.json"), JSON.stringify(statusMachines));
     if (afterUpdateMachines) writeFileSync(join(directory, "after-update-machines.json"), JSON.stringify(afterUpdateMachines));
     if (afterExecSecrets) writeFileSync(join(directory, "after-exec-secrets.json"), JSON.stringify(afterExecSecrets));
-    const script = steps.find((step) => step.id === id)?.run;
+    const script = steps.find((step) => step.id === id)?.run ??
+      workflow.jobs["runtime-diagnostics"].steps.find((step: any) => step.id === id)?.run;
     if (!script) throw new Error(`missing workflow step ${id}`);
     const volumePredicate = script.match(/\(\.name \/\/ \.Name\) == "([^"]+)" and \(\.region \/\/ \.Region\) == "([^"]+)"/);
     writeFileSync(join(directory, "volumes.json"), JSON.stringify(volumePredicate
@@ -242,6 +243,40 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
 }
 
 describe("managed deployment contract", () => {
+  test("read-only diagnostics exclude the deploy job and leave the fleet unchanged", () => {
+    expect(workflow.on.workflow_dispatch.inputs.runtime_diagnostics_only).toMatchObject({ default: false, type: "boolean" });
+    expect(workflow.jobs["runtime-diagnostics"].if).toBe("github.event_name == 'workflow_dispatch' && inputs.runtime_diagnostics_only");
+    expect(workflow.jobs.deploy.if).toContain("!inputs.runtime_diagnostics_only");
+    const result = runStep("runtime-diagnostics");
+    expect(result.code).toBe(0);
+    expect(result.calls.trim().split("\n")).toEqual(approvedMachineIds);
+    expect(result.updates).toBe("");
+    expect(result.machines).toEqual(fleet());
+    expect(result.observedSecrets).toEqual(stagedSecrets);
+    expect(result.stdout).toContain("Read-only feedback runtime diagnostics passed on the approved fleet.");
+  });
+
+  test("read-only diagnostics reject an unexpected image before remote execution", () => {
+    const machines = fleet();
+    machines[0]!.image_ref.digest = targetImage.split("@")[1]!;
+    const result = runStep("runtime-diagnostics", machines);
+    expect(result.code).not.toBe(0);
+    expect(result.stdout).toContain("Diagnostic fleet does not match the approved source image.");
+    expect(result.calls).toBe("");
+    expect(result.updates).toBe("");
+  });
+
+  test("read-only diagnostics identify the machine and reject a wrong runtime value", () => {
+    const machines = fleet();
+    Object.assign(machines[1]!, { feedback_runtime_on: true });
+    const result = runStep("runtime-diagnostics", machines);
+    expect(result.code).not.toBe(0);
+    expect(result.stdout).toContain("Reading feedback runtime on managed machine a1.");
+    expect(result.stdout).toContain("A managed machine did not prove feedback runtime is off.");
+    expect(result.calls.trim().split("\n")).toEqual(["a0", "a1"]);
+    expect(result.updates).toBe("");
+  });
+
   test("admits an owned stopped release command through source and rollout selection", () => {
     const observed = withReleaseMachine();
     for (const id of ["source-fleet", "feedback-preflight", "deploy"]) {
@@ -673,7 +708,7 @@ describe("managed deployment contract", () => {
     for (const input of ["machine_ids", "rollback_deadline_epoch", "rollback_target_sha", "rollback_source_sha", "rollback_source_image"]) {
       expect(workflow.on.workflow_dispatch.inputs[input]).toMatchObject({ required: true, type: "string" });
     }
-    expect(workflow.jobs.deploy.if).toBe("vars.FLY_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch'");
+    expect(workflow.jobs.deploy.if).toBe("vars.FLY_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && !inputs.runtime_diagnostics_only");
     expect(workflow.jobs.deploy.env.ROLLBACK_DEADLINE_EPOCH).toBe("${{ inputs.rollback_deadline_epoch }}");
     expect(workflow.jobs.deploy.env.ROLLBACK_TARGET_SHA).toBe("${{ inputs.rollback_target_sha }}");
     expect(workflow.jobs.deploy.env.ROLLBACK_SOURCE_SHA).toBe("${{ inputs.rollback_source_sha }}");

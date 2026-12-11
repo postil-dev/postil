@@ -14,7 +14,7 @@ import { parse } from "yaml";
 const root = join(import.meta.dir, "..");
 
 describe("deployment workflow trust boundaries", () => {
-  test("admits only manual deployments and exposes one deploy job", () => {
+  test("admits only manual deployments and isolates read-only diagnostics", () => {
     const workflow = parse(
       readFileSync(join(root, ".github/workflows/deploy.yml"), "utf8"),
     ) as {
@@ -23,10 +23,14 @@ describe("deployment workflow trust boundaries", () => {
     };
 
     expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
-    expect(Object.keys(workflow.jobs)).toEqual(["deploy"]);
+    expect(Object.keys(workflow.jobs)).toEqual(["runtime-diagnostics", "deploy"]);
+    expect(workflow.jobs["runtime-diagnostics"]!.name).toBeUndefined();
+    expect(workflow.jobs["runtime-diagnostics"]!.if).toBe(
+      "github.event_name == 'workflow_dispatch' && inputs.runtime_diagnostics_only",
+    );
     expect(workflow.jobs.deploy!.name).toBeUndefined();
     expect(workflow.jobs.deploy!.if).toBe(
-      "vars.FLY_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch'",
+      "vars.FLY_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && !inputs.runtime_diagnostics_only",
     );
   });
 
@@ -62,7 +66,9 @@ describe("deployment workflow trust boundaries", () => {
     expect(JSON.stringify(trustJob)).not.toContain("id-token");
     expect(run).toBeDefined();
     // GitHub reports a job without a display name under its job identifier.
-    expect(Object.keys(deployWorkflow.jobs)).toEqual(["deploy"]);
+    expect(Object.entries(deployWorkflow.jobs)
+      .filter(([id, job]) => (job.name ?? id) === "deploy")
+      .map(([id]) => id)).toEqual(["deploy"]);
     expect(deployWorkflow.jobs.deploy!.name).toBeUndefined();
     expect(run).toContain('.name == "deploy"');
     expect(evidenceStep?.env?.DEPLOY_HEAD_BRANCH).toBe(
@@ -171,8 +177,11 @@ printf '%s\n' "$*" >> "${delaysPath}"
     };
     const evidence = (deployConclusion: string) => ({
       "1": {
-        total_count: 1,
-        jobs: [{ name: "deploy", conclusion: deployConclusion }],
+        total_count: 2,
+        jobs: [
+          { name: "runtime-diagnostics", conclusion: "skipped" },
+          { name: "deploy", conclusion: deployConclusion },
+        ],
       },
     });
 
@@ -229,6 +238,20 @@ printf '%s\n' "$*" >> "${delaysPath}"
         status: 0,
         outputs: { conclusion: "skipped", trusted: "false" },
       });
+      for (const conclusion of ["success", "failure", "cancelled", "timed_out"]) {
+        expect(evaluate({ attempts: {
+          "1": {
+            total_count: 2,
+            jobs: [
+              { name: "runtime-diagnostics", conclusion },
+              { name: "deploy", conclusion: "skipped" },
+            ],
+          },
+        } })).toMatchObject({
+          status: 0,
+          outputs: { conclusion: "skipped", trusted: "false" },
+        });
+      }
 
       const rerun = evaluate({
         runAttempt: 2,
