@@ -112,6 +112,7 @@ SET staged_review_id = r.id,
 FROM reviews r
 WHERE j.id = $1::bigint AND j.status = 'running'
   AND j.active_claim_receipt_id = $2::bigint AND j.locked_by = $3
+  AND (j.payload->>'recoveryReviewId' IS NULL OR j.payload->>'recoveryReviewId' = r.id::text)
   AND r.id = $4::bigint AND r.status = 'running'
   AND EXISTS (
     SELECT 1 FROM job_attempt_receipts b

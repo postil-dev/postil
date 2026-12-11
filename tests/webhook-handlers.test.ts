@@ -4,6 +4,7 @@ import type { Pool } from "pg";
 
 import { createEphemeralDatabase, type EphemeralDatabase } from "./ephemeral-database";
 import { getSealingKey, seal } from "@/lib/crypto/seal";
+import { enableDiagnosticConsent } from "@/lib/diagnostic-archive";
 import type { PullRequestReviewContext } from "@/lib/github/checks";
 import {
   GITHUB_WEBHOOK_MAX_BODY_BYTES,
@@ -61,6 +62,8 @@ let liveMembershipOrgId = 999;
 let liveMembershipOrgLogin = "octo";
 let membershipFetchCount = 0;
 let pullRequestReviewContextFetchCount = 0;
+let pullRequestReviewContextError: Error | undefined;
+let pullRequestReviewContextRequest: { repoFullName: string; prNumber: number; hasSignal: boolean } | undefined;
 let pullRequestReviewContext: PullRequestReviewContext = {
   open: true,
   merged: false,
@@ -120,8 +123,10 @@ mock.module("@/lib/github/checks", () => ({
     });
   },
   getPullRequestHeadSha: async () => pullRequestHeadSha,
-  getPullRequestReviewContext: async () => {
+  getPullRequestReviewContext: async (_token: string, repoFullName: string, prNumber: number, signal?: AbortSignal) => {
     pullRequestReviewContextFetchCount += 1;
+    pullRequestReviewContextRequest = { repoFullName, prNumber, hasSignal: signal !== undefined };
+    if (pullRequestReviewContextError) throw pullRequestReviewContextError;
     return pullRequestReviewContext;
   },
   getPullRequestReviewComment: async () => reviewCommentRoot,
@@ -225,6 +230,8 @@ describeDb("webhook handler behaviour", () => {
     liveMembershipOrgLogin = "octo";
     membershipFetchCount = 0;
     pullRequestReviewContextFetchCount = 0;
+    pullRequestReviewContextError = undefined;
+    pullRequestReviewContextRequest = undefined;
     globalThis.fetch = Object.assign(
       async (input: string | URL | Request) => {
         const url =
@@ -290,6 +297,7 @@ describeDb("webhook handler behaviour", () => {
     await pool.query(
       "TRUNCATE private_worker_rehearsals, respond_deliveries, jobs RESTART IDENTITY",
     );
+    await pool.query("TRUNCATE diagnostic_archive_artifacts, diagnostic_archive_consents, diagnostic_archive_failures RESTART IDENTITY");
     await pool.query("TRUNCATE webhook_deliveries");
     await pool.query(
       "DELETE FROM deployment_capabilities WHERE name LIKE 'hosted-inference-%'",
@@ -2649,6 +2657,7 @@ describeDb("webhook handler behaviour", () => {
     const orgId = await seedOrg();
     const inst = await seedInstallation(orgId, 710);
     const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    expect(await enableDiagnosticConsent("octo", 999, pool)).toBe(true);
     const publicationId = await seedPublishedFinding(repoId);
 
     expect((await feedbackReply("finding-feedback-wrong", 9101, "This finding is wrong.")).status)
@@ -2681,6 +2690,15 @@ describeDb("webhook handler behaviour", () => {
     })).status).toBe(200);
     expect((await feedbackReply("finding-feedback-replay", 9101, "This finding is wrong.")).status)
       .toBe(200);
+    let archivedReplies = 0;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      archivedReplies = Number((await pool.query(
+        "SELECT count(*)::int AS count FROM diagnostic_archive_artifacts WHERE organization_id=$1 AND kind='thread_reply'",
+        [orgId])).rows[0].count);
+      if (archivedReplies === 5) break;
+      await Bun.sleep(50);
+    }
+    expect(archivedReplies).toBe(5);
 
     const feedback = await pool.query<{
       finding_publication_id: string;
@@ -2747,6 +2765,27 @@ describeDb("webhook handler behaviour", () => {
        )
     `, [publicationId]);
     expect(state.rows).toEqual([{ gate_failing: true, approval_count: 0 }]);
+  });
+
+  test("acknowledges feedback while the archive consent table is locked", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    await seedPublishedFinding(repoId);
+    expect(await enableDiagnosticConsent("octo", 999, pool)).toBe(true);
+    const locker = await pool.connect();
+    try {
+      await locker.query("BEGIN");
+      await locker.query("LOCK TABLE diagnostic_archive_consents IN ACCESS EXCLUSIVE MODE");
+      const startedAt = Date.now();
+      expect((await feedbackReply("archive-lock-feedback", 9199, "This finding is wrong.")).status).toBe(200);
+      expect(Date.now() - startedAt).toBeLessThan(1200);
+      expect((await pool.query("SELECT count(*)::int AS count FROM finding_feedback")).rows[0].count).toBe(1);
+    } finally {
+      await locker.query("COMMIT");
+      locker.release();
+    }
+    await Bun.sleep(100);
   });
 
   test("keeps operational-sentinel feedback separate from gate decisions", async () => {
@@ -2860,6 +2899,131 @@ describeDb("webhook handler behaviour", () => {
         JOIN reviews review ON review.id = publication.review_id
        WHERE publication.id = $1`, [publicationId]);
     expect(control.rows).toEqual([{ gate_failing: true, current_state: "inline", approvals: 0 }]);
+    expect(pullRequestReviewContextFetchCount).toBe(0);
+  });
+
+  test("recovers a legacy review author through a scheduled reconciliation job", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    const publicationId = await seedPublishedFinding(repoId);
+    pullRequestReviewContext = { ...pullRequestReviewContext,
+      authorGithubId: 511, authorLogin: "pull-request-author" };
+    reviewCommentReactions = [{
+      id: 9351, content: "+1", createdAt: new Date("2026-08-24T12:34:56Z"),
+      user: { id: 511, login: "pull-request-author", type: "User" },
+    }];
+
+    const now = new Date();
+    expect(await scheduleFindingFeedbackReconciliationJobs(pool, now)).toBe(1);
+    const job = await claimJob(pool, "legacy-author", ["finding-feedback-reconciliation"]);
+    expect(job?.payload.findingPublicationId).toBe(publicationId);
+    await runClaimedJob(job!, "legacy-author");
+
+    const result = await pool.query<{
+      status: string; actor_is_pr_author: boolean; pr_author_github_id: string;
+      pr_author_login_snapshot: string; stored_author_github_id: string | null;
+      last_successful_at: Date | null;
+    }>(`SELECT job.status, feedback.actor_is_pr_author, feedback.pr_author_github_id,
+              feedback.pr_author_login_snapshot, review.author_github_id AS stored_author_github_id,
+              reconciliation.last_successful_at
+         FROM jobs job
+         JOIN finding_feedback_reconciliations reconciliation
+           ON job.payload->>'findingPublicationId' = reconciliation.finding_publication_id::text
+         JOIN finding_publications publication ON publication.id = reconciliation.finding_publication_id
+         JOIN reviews review ON review.id = publication.review_id
+         JOIN finding_feedback feedback ON feedback.finding_publication_id = publication.id
+        WHERE publication.id = $1`, [publicationId]);
+    expect(result.rows).toEqual([{
+      status: "done", actor_is_pr_author: true, pr_author_github_id: "511",
+      pr_author_login_snapshot: "pull-request-author", stored_author_github_id: null,
+      last_successful_at: expect.any(Date),
+    }]);
+    expect(pullRequestReviewContextRequest).toEqual({
+      repoFullName: "octo/finding-feedback", prNumber: 9, hasSignal: true,
+    });
+    expect(pullRequestReviewContextFetchCount).toBe(1);
+  });
+
+  test("rejects conflicting stored author identity without recording feedback", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    const publicationId = await seedPublishedFinding(repoId);
+    await pool.query(
+      `UPDATE reviews SET author_github_id = 512
+        WHERE id = (SELECT review_id FROM finding_publications WHERE id = $1)`,
+      [publicationId],
+    );
+    pullRequestReviewContext = { ...pullRequestReviewContext,
+      authorGithubId: 511, authorLogin: "pull-request-author" };
+    reviewCommentReactions = [{
+      id: 9352, content: "+1", createdAt: new Date("2026-08-24T12:34:56Z"),
+      user: { id: 511, login: "pull-request-author", type: "User" },
+    }];
+
+    await expect(reconcileFindingFeedbackReactions(getDb(), publicationId))
+      .rejects.toThrow("identity is unavailable");
+    const result = await pool.query<{ feedback_count: number; last_error: string | null }>(
+      `SELECT (SELECT count(*)::int FROM finding_feedback WHERE finding_publication_id = $1) AS feedback_count,
+              last_error FROM finding_feedback_reconciliations WHERE finding_publication_id = $1`,
+      [publicationId],
+    );
+    expect(result.rows).toEqual([{
+      feedback_count: 0, last_error: expect.stringContaining("identity is unavailable"),
+    }]);
+    expect(pullRequestReviewContextFetchCount).toBe(1);
+  });
+
+  test("keeps a matching stored author id when only the login is missing", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    const publicationId = await seedPublishedFinding(repoId);
+    await pool.query(
+      `UPDATE reviews SET author_github_id = 511
+        WHERE id = (SELECT review_id FROM finding_publications WHERE id = $1)`,
+      [publicationId],
+    );
+    pullRequestReviewContext = { ...pullRequestReviewContext,
+      authorGithubId: 511, authorLogin: "pull-request-author" };
+    reviewCommentReactions = [{
+      id: 9353, content: "+1", createdAt: new Date("2026-08-24T12:34:56Z"),
+      user: { id: 511, login: "pull-request-author", type: "User" },
+    }];
+
+    await expect(reconcileFindingFeedbackReactions(getDb(), publicationId))
+      .resolves.toEqual({ captured: 1 });
+    const result = await pool.query<{ author_github_id: string; author_login: string | null }>(
+      `SELECT author_github_id, author_login FROM reviews
+        WHERE id = (SELECT review_id FROM finding_publications WHERE id = $1)`,
+      [publicationId],
+    );
+    expect(result.rows).toEqual([{ author_github_id: "511", author_login: null }]);
+    expect(pullRequestReviewContextFetchCount).toBe(1);
+  });
+
+  test("backs off when legacy author lookup fails or returns no valid author", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    const publicationId = await seedPublishedFinding(repoId);
+    pullRequestReviewContextError = new realChecks.GitHubHttpError(404, "missing PR");
+    await expect(reconcileFindingFeedbackReactions(getDb(), publicationId))
+      .rejects.toThrow("identity is unavailable");
+    pullRequestReviewContextError = undefined;
+    pullRequestReviewContext = { ...pullRequestReviewContext, authorGithubId: 511,
+      authorLogin: "invalid login" };
+    await expect(reconcileFindingFeedbackReactions(getDb(), publicationId))
+      .rejects.toThrow("identity is unavailable");
+    const result = await pool.query<{
+      attempt_count: number; last_successful_at: Date | null; feedback_count: number;
+    }>(`SELECT attempt_count, last_successful_at,
+              (SELECT count(*)::int FROM finding_feedback WHERE finding_publication_id = $1) AS feedback_count
+         FROM finding_feedback_reconciliations WHERE finding_publication_id = $1`, [publicationId]);
+    expect(result.rows).toEqual([{
+      attempt_count: 2, last_successful_at: null, feedback_count: 0,
+    }]);
   });
 
   test("completes feedback reconciliation for a bot-authored pull request", async () => {
@@ -3049,6 +3213,77 @@ describeDb("webhook handler behaviour", () => {
       [publicationId],
     );
     expect(state.rows[0]).toMatchObject({ attempt_count: 0, last_error: null });
+  });
+
+  test("backs off a terminal job with unavailable publication identity", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    const publicationId = await seedPublishedFinding(repoId);
+    await pool.query(
+      `UPDATE reviews SET author_login = 'invalid login'
+        WHERE id = (SELECT review_id FROM finding_publications WHERE id = $1)`,
+      [publicationId],
+    );
+    const now = new Date();
+
+    expect(await scheduleFindingFeedbackReconciliationJobs(pool, now)).toBe(1);
+    await pool.query(
+      `UPDATE jobs SET max_attempts = 1
+        WHERE kind = 'finding-feedback-reconciliation'
+          AND payload->>'findingPublicationId' = $1`,
+      [String(publicationId)],
+    );
+    const job = await claimJob(pool, "invalid-feedback-identity", ["finding-feedback-reconciliation"]);
+    expect(job?.payload.findingPublicationId).toBe(publicationId);
+    await runClaimedJob(job!, "invalid-feedback-identity");
+    const afterRun = new Date();
+
+    const state = await pool.query<{
+      attempt_count: number;
+      next_reconcile_at: Date;
+      last_successful_at: Date | null;
+      last_error: string | null;
+      status: string;
+      feedback_count: number;
+    }>(
+      `SELECT reconciliation.attempt_count, reconciliation.next_reconcile_at,
+              reconciliation.last_successful_at, reconciliation.last_error,
+              job.status, (SELECT count(*)::int FROM finding_feedback
+                            WHERE finding_publication_id = $1) AS feedback_count
+         FROM finding_feedback_reconciliations reconciliation
+         JOIN jobs job ON job.payload->>'findingPublicationId' = reconciliation.finding_publication_id::text
+        WHERE reconciliation.finding_publication_id = $1`,
+      [publicationId],
+    );
+    expect(state.rows).toHaveLength(1);
+    expect(state.rows[0]).toMatchObject({
+      attempt_count: 1,
+      last_successful_at: null,
+      status: "failed",
+      feedback_count: 0,
+    });
+    expect(state.rows[0]!.last_error).toContain("identity is unavailable");
+    expect(pullRequestReviewContextFetchCount).toBe(0);
+    expect(state.rows[0]!.next_reconcile_at.getTime()).toBeGreaterThanOrEqual(now.getTime() + 5 * 60_000);
+    expect(state.rows[0]!.next_reconcile_at.getTime()).toBeLessThanOrEqual(afterRun.getTime() + 5 * 60_000);
+    expect(await scheduleFindingFeedbackReconciliationJobs(pool, now, now)).toBe(0);
+    expect(await scheduleFindingFeedbackReconciliationJobs(
+      pool, state.rows[0]!.next_reconcile_at, now,
+    )).toBe(1);
+
+    await pool.query(
+      `UPDATE reviews SET status = 'stale'
+        WHERE id = (SELECT review_id FROM finding_publications WHERE id = $1)`,
+      [publicationId],
+    );
+    await expect(reconcileFindingFeedbackReactions(getDb(), publicationId)).resolves.toEqual({ captured: 0 });
+    const staleState = await pool.query<{ attempt_count: number; last_successful_at: Date | null }>(
+      `SELECT attempt_count, last_successful_at FROM finding_feedback_reconciliations
+        WHERE finding_publication_id = $1`,
+      [publicationId],
+    );
+    expect(staleState.rows).toEqual([{ attempt_count: 1, last_successful_at: null }]);
   });
 
   test("honors a failed reconciliation retry deadline before cutoff catchup", async () => {

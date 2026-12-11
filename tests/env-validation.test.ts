@@ -127,7 +127,7 @@ describe("worker startup environment validation", () => {
     expect(deployWorkflow).not.toContain("--skip-release-command");
     expect(flyConfig).toContain('POSTIL_HOSTED_INFERENCE_ENABLED = "1"');
     expect(deployWorkflow).toMatch(
-      /- name: Deploy managed fleet\n\s+id: deploy\n\s+timeout-minutes: 10/,
+      /id: deploy\n\s+timeout-minutes: 10/,
     );
     expect(deployWorkflow).toContain(
       "always() && steps.source-fleet.outcome == 'success' && steps.secret-contract.outcome == 'success' && steps.deploy.outputs.attempted == 'true'",
@@ -148,6 +148,16 @@ describe("worker startup environment validation", () => {
       managedMachine("monitor"),
     ];
     expect(verifyManagedFleet(root, validFleet).exitCode).toBe(0);
+    const equivalentReferences = structuredClone(validFleet);
+    equivalentReferences[0]!.config.image =
+      `registry.fly.io/postil-web@${equivalentReferences[0]!.image_ref.digest}`;
+    expect(verifyManagedFleet(root, equivalentReferences).exitCode).toBe(0);
+    const differentResolvedImage = structuredClone(validFleet);
+    differentResolvedImage[0]!.image_ref.digest = `sha256:${"b".repeat(64)}`;
+    expect(verifyManagedFleet(root, differentResolvedImage).exitCode).not.toBe(0);
+    const unresolvedImage = structuredClone(validFleet);
+    unresolvedImage[0]!.image_ref.digest = "";
+    expect(verifyManagedFleet(root, unresolvedImage).exitCode).not.toBe(0);
     expect(
       verifyManagedFleet(root, [...validFleet, managedMachine("worker", "0", "1")])
         .exitCode,
@@ -210,7 +220,7 @@ describe("worker startup environment validation", () => {
 
     const typecheck = deployWorkflow.indexOf("- name: Verify deploy source types");
     const secrets = deployWorkflow.indexOf("- name: Verify runtime secret contract");
-    const deploy = deployWorkflow.indexOf("- name: Deploy managed fleet");
+    const deploy = deployWorkflow.indexOf("id: deploy\n");
     expect(typecheck).toBeGreaterThan(-1);
     expect(deployWorkflow.slice(typecheck, secrets)).toContain(
       "bun install --frozen-lockfile",
@@ -243,6 +253,11 @@ function managedMachine(
 ) {
   return {
     state,
+    image_ref: {
+      registry: "registry.fly.io",
+      repository: "postil-web",
+      digest: `sha256:${(image.endsWith(":other") ? "b" : "a").repeat(64)}`,
+    },
     config: {
       image,
       metadata: {
@@ -281,6 +296,8 @@ describe("web startup environment validation", () => {
     process.env.WORKER_HEARTBEAT_INTERVAL_MS = "30000";
     process.env.POSTIL_MONITOR_ALERT_STATE_PATH =
       "/var/lib/postil-monitor/alert-state.json";
+    const integrationKey = crypto.randomUUID();
+    process.env.ILERT_INTEGRATION_KEY = integrationKey;
     process.env.OPENROUTER_MANAGEMENT_API_KEY = "management-test-key";
     process.env.POSTIL_OPENROUTER_DEVELOPMENT_KEY_NAME = "development-test-key";
     process.env.POSTIL_OPENROUTER_PRODUCTION_KEY_NAME = "production-test-key";
@@ -299,6 +316,13 @@ describe("web startup environment validation", () => {
     delete process.env.WORKER_HEARTBEAT_INTERVAL_MS;
     expect(() => validateEnv("monitor")).toThrow(/WORKER_HEARTBEAT_INTERVAL_MS/);
     process.env.WORKER_HEARTBEAT_INTERVAL_MS = "30000";
+    // A self-hosted monitor without an alerting account still starts; the
+    // missing key surfaces on each delivery attempt instead.
+    delete process.env.ILERT_INTEGRATION_KEY;
+    expect(() => validateEnv("monitor")).not.toThrow();
+    process.env.ILERT_INTEGRATION_KEY = "   ";
+    expect(() => validateEnv("monitor")).not.toThrow();
+    process.env.ILERT_INTEGRATION_KEY = integrationKey;
     delete process.env.OPENROUTER_MANAGEMENT_API_KEY;
     delete process.env.POSTIL_OPENROUTER_DEVELOPMENT_KEY_NAME;
     delete process.env.POSTIL_OPENROUTER_PRODUCTION_KEY_NAME;

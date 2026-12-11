@@ -1,5 +1,5 @@
 {
-  "id": "31fd9a18-d064-4279-ab36-bda354b5cfbb",
+  "id": "9576e7c1-ebcb-48e3-9e8f-028af317f9ef",
   "prevId": "a4d88b6e-4d79-48ac-ba79-eb48c407f0b6",
   "version": "7",
   "dialect": "postgresql",
@@ -1983,6 +1983,309 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.diagnostic_archive_artifacts": {
+      "name": "diagnostic_archive_artifacts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "bigint",
+          "primaryKey": true,
+          "notNull": true,
+          "identity": {
+            "type": "always",
+            "name": "diagnostic_archive_artifacts_id_seq",
+            "schema": "public",
+            "increment": "1",
+            "startWith": "1",
+            "minValue": "1",
+            "maxValue": "9223372036854775807",
+            "cache": "1",
+            "cycle": false
+          }
+        },
+        "organization_id": {
+          "name": "organization_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "github_organization_id": {
+          "name": "github_organization_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "github_repository_id": {
+          "name": "github_repository_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "review_public_id": {
+          "name": "review_public_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_id": {
+          "name": "review_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "generation": {
+          "name": "generation",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sequence": {
+          "name": "sequence",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ciphertext": {
+          "name": "ciphertext",
+          "type": "bytea",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "captured_at": {
+          "name": "captured_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "diagnostic_archive_artifacts_organization_id_generation_kind_sequence_unique": {
+          "name": "diagnostic_archive_artifacts_organization_id_generation_kind_sequence_unique",
+          "columns": [
+            {
+              "expression": "organization_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "generation",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "sequence",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "diagnostic_archive_expiry_idx": {
+          "name": "diagnostic_archive_expiry_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "diagnostic_archive_scope_idx": {
+          "name": "diagnostic_archive_scope_idx",
+          "columns": [
+            {
+              "expression": "organization_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "review_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "diagnostic_archive_kind_check": {
+          "name": "diagnostic_archive_kind_check",
+          "value": "\"diagnostic_archive_artifacts\".\"kind\" IN ('review_input', 'provider_request', 'provider_response', 'provider_error', 'partial_output', 'review_outcome', 'review_log', 'thread_reply')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.diagnostic_archive_consents": {
+      "name": "diagnostic_archive_consents",
+      "schema": "",
+      "columns": {
+        "organization_id": {
+          "name": "organization_id",
+          "type": "bigint",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "github_organization_id": {
+          "name": "github_organization_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "enabled": {
+          "name": "enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "generation": {
+          "name": "generation",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "retention_days": {
+          "name": "retention_days",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 90
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "diagnostic_archive_retention_days_check": {
+          "name": "diagnostic_archive_retention_days_check",
+          "value": "\"diagnostic_archive_consents\".\"retention_days\" BETWEEN 1 AND 365"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.diagnostic_archive_failures": {
+      "name": "diagnostic_archive_failures",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "bigint",
+          "primaryKey": true,
+          "notNull": true,
+          "identity": {
+            "type": "always",
+            "name": "diagnostic_archive_failures_id_seq",
+            "schema": "public",
+            "increment": "1",
+            "startWith": "1",
+            "minValue": "1",
+            "maxValue": "9223372036854775807",
+            "cache": "1",
+            "cycle": false
+          }
+        },
+        "organization_id": {
+          "name": "organization_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "review_id": {
+          "name": "review_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "failure_code": {
+          "name": "failure_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "occurred_at": {
+          "name": "occurred_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.finding_approvals": {
       "name": "finding_approvals",
       "schema": "",
@@ -3906,18 +4209,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "active_claim_receipt_id": {
-          "name": "active_claim_receipt_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "staged_review_id": {
-          "name": "staged_review_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -3981,21 +4272,7 @@
           "with": {}
         }
       },
-      "foreignKeys": {
-        "jobs_active_claim_receipt_id_job_attempt_receipts_receipt_id_fk": {
-          "name": "jobs_active_claim_receipt_id_job_attempt_receipts_receipt_id_fk",
-          "tableFrom": "jobs",
-          "tableTo": "job_attempt_receipts",
-          "columnsFrom": [
-            "active_claim_receipt_id"
-          ],
-          "columnsTo": [
-            "receipt_id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
+      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -7742,12 +8019,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
-        },
-        "origin_claim_receipt_id": {
-          "name": "origin_claim_receipt_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -7847,19 +8118,6 @@
             "id"
           ],
           "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "reviews_origin_claim_receipt_id_job_attempt_receipts_receipt_id_fk": {
-          "name": "reviews_origin_claim_receipt_id_job_attempt_receipts_receipt_id_fk",
-          "tableFrom": "reviews",
-          "tableTo": "job_attempt_receipts",
-          "columnsFrom": [
-            "origin_claim_receipt_id"
-          ],
-          "columnsTo": [
-            "receipt_id"
-          ],
-          "onDelete": "no action",
           "onUpdate": "no action"
         }
       },
@@ -8364,360 +8622,6 @@
         "webhook_deliveries_payload_completion_check": {
           "name": "webhook_deliveries_payload_completion_check",
           "value": "(\"webhook_deliveries\".\"payload\" IS NULL) = (\"webhook_deliveries\".\"completed_at\" IS NOT NULL)"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.job_attempt_receipts": {
-      "name": "job_attempt_receipts",
-      "schema": "",
-      "columns": {
-        "receipt_id": {
-          "name": "receipt_id",
-          "type": "bigint",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "predecessor_id": {
-          "name": "predecessor_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "source_epoch": {
-          "name": "source_epoch",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "schema_version": {
-          "name": "schema_version",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "claim_receipt_id": {
-          "name": "claim_receipt_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "claim_kind": {
-          "name": "claim_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'claim'"
-        },
-        "binding_receipt_id": {
-          "name": "binding_receipt_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "binding_kind": {
-          "name": "binding_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'review_bound'"
-        },
-        "job_id": {
-          "name": "job_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ordinal": {
-          "name": "ordinal",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "job_kind": {
-          "name": "job_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "review_id": {
-          "name": "review_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "review_public_id": {
-          "name": "review_public_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "event_kind": {
-          "name": "event_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "outcome": {
-          "name": "outcome",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "phase": {
-          "name": "phase",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "category": {
-          "name": "category",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recovered": {
-          "name": "recovered",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recovery": {
-          "name": "recovery",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "occurred_at": {
-          "name": "occurred_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "clock_timestamp()"
-        }
-      },
-      "indexes": {
-        "job_attempt_one_closure": {
-          "name": "job_attempt_one_closure",
-          "columns": [
-            {
-              "expression": "claim_receipt_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"job_attempt_receipts\".\"event_kind\" = 'queue_closed'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "job_attempt_one_binding": {
-          "name": "job_attempt_one_binding",
-          "columns": [
-            {
-              "expression": "claim_receipt_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "review_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"job_attempt_receipts\".\"event_kind\" = 'review_bound'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "job_attempt_one_observation": {
-          "name": "job_attempt_one_observation",
-          "columns": [
-            {
-              "expression": "claim_receipt_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "review_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "outcome",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"job_attempt_receipts\".\"event_kind\" = 'review_observed'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "job_attempt_receipts_predecessor_id_job_attempt_receipts_receipt_id_fk": {
-          "name": "job_attempt_receipts_predecessor_id_job_attempt_receipts_receipt_id_fk",
-          "tableFrom": "job_attempt_receipts",
-          "tableTo": "job_attempt_receipts",
-          "columnsFrom": [
-            "predecessor_id"
-          ],
-          "columnsTo": [
-            "receipt_id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        },
-        "job_attempt_receipts_claim_receipt_id_job_id_ordinal_job_kind_claim_kind_job_attempt_receipts_receipt_id_job_id_ordinal_job_kind_event_kind_fk": {
-          "name": "job_attempt_receipts_claim_receipt_id_job_id_ordinal_job_kind_claim_kind_job_attempt_receipts_receipt_id_job_id_ordinal_job_kind_event_kind_fk",
-          "tableFrom": "job_attempt_receipts",
-          "tableTo": "job_attempt_receipts",
-          "columnsFrom": [
-            "claim_receipt_id",
-            "job_id",
-            "ordinal",
-            "job_kind",
-            "claim_kind"
-          ],
-          "columnsTo": [
-            "receipt_id",
-            "job_id",
-            "ordinal",
-            "job_kind",
-            "event_kind"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        },
-        "job_attempt_receipts_binding_receipt_id_claim_receipt_id_job_id_review_id_review_public_id_binding_kind_job_attempt_receipts_receipt_id_claim_receipt_id_job_id_review_id_review_public_id_event_kind_fk": {
-          "name": "job_attempt_receipts_binding_receipt_id_claim_receipt_id_job_id_review_id_review_public_id_binding_kind_job_attempt_receipts_receipt_id_claim_receipt_id_job_id_review_id_review_public_id_event_kind_fk",
-          "tableFrom": "job_attempt_receipts",
-          "tableTo": "job_attempt_receipts",
-          "columnsFrom": [
-            "binding_receipt_id",
-            "claim_receipt_id",
-            "job_id",
-            "review_id",
-            "review_public_id",
-            "binding_kind"
-          ],
-          "columnsTo": [
-            "receipt_id",
-            "claim_receipt_id",
-            "job_id",
-            "review_id",
-            "review_public_id",
-            "event_kind"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "job_attempt_receipts_predecessor_id_unique": {
-          "name": "job_attempt_receipts_predecessor_id_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "predecessor_id"
-          ]
-        },
-        "job_attempt_receipts_receipt_id_job_id_ordinal_job_kind_event_kind_unique": {
-          "name": "job_attempt_receipts_receipt_id_job_id_ordinal_job_kind_event_kind_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "receipt_id",
-            "job_id",
-            "ordinal",
-            "job_kind",
-            "event_kind"
-          ]
-        },
-        "job_attempt_receipts_receipt_id_claim_receipt_id_job_id_review_id_review_public_id_event_kind_unique": {
-          "name": "job_attempt_receipts_receipt_id_claim_receipt_id_job_id_review_id_review_public_id_event_kind_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "receipt_id",
-            "claim_receipt_id",
-            "job_id",
-            "review_id",
-            "review_public_id",
-            "event_kind"
-          ]
-        }
-      },
-      "policies": {},
-      "checkConstraints": {
-        "job_attempt_receipt_check_1": {
-          "name": "job_attempt_receipt_check_1",
-          "value": "schema_version = 1"
-        },
-        "job_attempt_receipt_check_2": {
-          "name": "job_attempt_receipt_check_2",
-          "value": "claim_kind = 'claim'"
-        },
-        "job_attempt_receipt_check_3": {
-          "name": "job_attempt_receipt_check_3",
-          "value": "binding_kind = 'review_bound'"
-        },
-        "job_attempt_receipt_check_4": {
-          "name": "job_attempt_receipt_check_4",
-          "value": "job_kind IN ('review','review-feedback')"
-        },
-        "job_attempt_receipt_check_5": {
-          "name": "job_attempt_receipt_check_5",
-          "value": "event_kind IN ('genesis','claim','review_bound','review_observed','incident','queue_closed')"
-        },
-        "job_attempt_receipt_check_6": {
-          "name": "job_attempt_receipt_check_6",
-          "value": "phase IN ('planner','review','scorer','respond')"
-        },
-        "job_attempt_receipt_check_7": {
-          "name": "job_attempt_receipt_check_7",
-          "value": "category IN ('providerError','invalidOutput','timeout','deadline')"
-        },
-        "job_attempt_receipt_check_8": {
-          "name": "job_attempt_receipt_check_8",
-          "value": "recovery IN ('repair','fallback')"
-        },
-        "job_attempt_receipt_check_9": {
-          "name": "job_attempt_receipt_check_9",
-          "value": "isfinite(occurred_at)"
-        },
-        "job_attempt_receipt_check_10": {
-          "name": "job_attempt_receipt_check_10",
-          "value": "\n    (event_kind = 'genesis' AND receipt_id = 0 AND source_epoch IS NOT NULL\n      AND predecessor_id IS NULL AND claim_receipt_id IS NULL AND binding_receipt_id IS NULL\n      AND job_id IS NULL AND ordinal IS NULL AND job_kind IS NULL AND review_id IS NULL\n      AND review_public_id IS NULL AND outcome IS NULL AND phase IS NULL AND category IS NULL\n      AND recovered IS NULL AND recovery IS NULL)\n    OR\n    (event_kind <> 'genesis' AND receipt_id > 0 AND source_epoch IS NULL\n      AND predecessor_id IS NOT NULL AND predecessor_id < receipt_id\n      AND claim_receipt_id IS NOT NULL AND claim_receipt_id <= receipt_id\n      AND job_id IS NOT NULL AND job_id > 0 AND ordinal IS NOT NULL AND ordinal > 0\n      AND job_kind IS NOT NULL AND outcome IS NOT NULL)\n  "
-        },
-        "job_attempt_receipt_check_11": {
-          "name": "job_attempt_receipt_check_11",
-          "value": "(review_id IS NULL) = (review_public_id IS NULL)"
-        },
-        "job_attempt_receipt_check_12": {
-          "name": "job_attempt_receipt_check_12",
-          "value": "review_id IS NULL OR review_id > 0"
-        },
-        "job_attempt_receipt_check_13": {
-          "name": "job_attempt_receipt_check_13",
-          "value": "\n    (event_kind = 'genesis') OR\n    (event_kind = 'claim' AND claim_receipt_id = receipt_id AND review_id IS NULL AND outcome = 'started') OR\n    (event_kind = 'review_bound' AND review_id IS NOT NULL AND outcome = 'bound') OR\n    (event_kind = 'review_observed' AND review_id IS NOT NULL AND outcome IN ('staged','completed','failed','interrupted','cancelled')) OR\n    (event_kind = 'incident' AND review_id IS NOT NULL AND outcome = 'observed') OR\n    (event_kind = 'queue_closed' AND review_id IS NULL AND outcome IN ('succeeded','retry','failed','continued','interrupted','cancelled','coalesced','deferred'))\n  "
-        },
-        "job_attempt_receipt_check_14": {
-          "name": "job_attempt_receipt_check_14",
-          "value": "(binding_receipt_id IS NOT NULL) = (event_kind IN ('review_observed','incident'))"
-        },
-        "job_attempt_receipt_check_15": {
-          "name": "job_attempt_receipt_check_15",
-          "value": "\n    (event_kind = 'incident' AND phase IS NOT NULL AND category IS NOT NULL AND recovered IS NOT NULL\n      AND recovered = (recovery IS NOT NULL))\n    OR (event_kind <> 'incident' AND phase IS NULL AND category IS NULL AND recovered IS NULL AND recovery IS NULL)\n  "
         }
       },
       "isRLSEnabled": false

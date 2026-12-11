@@ -4,12 +4,14 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReviewJobPayload } from "@/lib/queue";
+import { enableDiagnosticConsent } from "@/lib/diagnostic-archive";
 import { createEphemeralDatabase, type EphemeralDatabase } from "./ephemeral-database";
 
 const describeDb = process.env.POSTIL_TEST_DATABASE_URL ? describe : describe.skip;
 const originalFetch = globalThis.fetch;
 const originalDatabase = process.env.DATABASE_URL;
 const originalEnabled = process.env.POSTIL_REVIEW_FEEDBACK_ENABLED;
+const originalSealingKey = process.env.POSTIL_SEALING_KEY;
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 let reply = "The documented deployment sequence includes a restore after initial installation.";
@@ -59,6 +61,7 @@ describeDb("durable review feedback admission", () => {
     database = await createEphemeralDatabase("review_feedback");
     process.env.DATABASE_URL = database.url;
     process.env.POSTIL_REVIEW_FEEDBACK_ENABLED = "1";
+    process.env.POSTIL_SEALING_KEY = "ab".repeat(32);
     const org = await database.pool.query("INSERT INTO organizations (slug, name, github_org_id) VALUES ('feedback-owner', 'Feedback owner', 91) RETURNING id");
     orgId = Number(org.rows[0].id);
     const installation = await database.pool.query(`INSERT INTO installations
@@ -98,6 +101,8 @@ describeDb("durable review feedback admission", () => {
     else process.env.DATABASE_URL = originalDatabase;
     if (originalEnabled === undefined) delete process.env.POSTIL_REVIEW_FEEDBACK_ENABLED;
     else process.env.POSTIL_REVIEW_FEEDBACK_ENABLED = originalEnabled;
+    if (originalSealingKey === undefined) delete process.env.POSTIL_SEALING_KEY;
+    else process.env.POSTIL_SEALING_KEY = originalSealingKey;
     await database?.drop();
   });
 
@@ -167,7 +172,18 @@ describeDb("durable review feedback admission", () => {
 
   test("recovers historical evidence once, isolates old consumers, and retains context through legacy coalescing", async () => {
     const pool = database.pool;
+    expect(await enableDiagnosticConsent("feedback-owner", 91, pool)).toBe(true);
+    await pool.query("UPDATE review_feedback_control SET mode='enabled' WHERE id=1");
     await reconcileReviewFeedback(identity, pool);
+    let archived = 0;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      archived = Number((await pool.query(
+        "SELECT count(*)::int AS count FROM diagnostic_archive_artifacts WHERE organization_id=$1 AND kind='thread_reply'",
+        [orgId])).rows[0].count);
+      if (archived > 0) break;
+      await Bun.sleep(50);
+    }
+    expect(archived).toBeGreaterThan(0);
     let jobs = await pool.query("SELECT id, kind, payload FROM jobs WHERE kind IN ('review', 'review-feedback') ORDER BY id");
     expect(jobs.rows).toHaveLength(1);
     const first = jobs.rows[0];

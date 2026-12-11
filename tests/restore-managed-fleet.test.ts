@@ -1,0 +1,372 @@
+import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parse } from "yaml";
+import { authenticate, captureManifest, restore, validateCallerEvent, validateManifest, type Adapter, type Manifest } from "../scripts/restore-managed-fleet";
+
+const sourceSha = "a".repeat(40), targetSha = "b".repeat(40), head = "c".repeat(40);
+process.env.METRICS_API_KEY = "fixture-only";
+const sourceImage = `registry.fly.io/postil-web@sha256:${"d".repeat(64)}`;
+const targetImage = `registry.fly.io/postil-web@sha256:${"e".repeat(64)}`;
+const secrets = [{ name: "DATABASE_URL", digest: "one-way-digest", status: "Deployed" },
+  { name: "POSTIL_REVIEW_FEEDBACK_ENABLED", digest: "feedback-digest", status: "Deployed" }];
+function source() {
+  return ["web", "web", "worker", "worker", "monitor"].map((group, index) => ({
+    id: `a${index}`, region: "lhr", state: "started", host_status: "ok", checks: [{ status: "passing" }],
+    image_ref: { registry: "registry.fly.io", repository: "postil-web", digest: `sha256:${"d".repeat(64)}` },
+    release: sourceSha,
+    config: { image: sourceImage, metadata: { fly_process_group: group, fly_platform_version: "v2" },
+      env: { PRIVATE_FIXTURE: "raw-environment-value" }, mounts: group === "monitor" ? [{ path: "/var/lib/postil-monitor", volume: "vol_test" }] : [] },
+  }));
+}
+function fixture() {
+  const machines = source();
+  const manifest = captureManifest({ machines, secrets: structuredClone(secrets), activeIds: machines.map(item => item.id),
+    retainedIds: [], runId: 100, attempt: 1, workflowHead: head, runtimeTarget: targetSha, sourceSha, sourceImage, targetImage });
+  return { machines, manifest };
+}
+type State = { machines: ReturnType<typeof source>; secrets: typeof secrets; manifest: Manifest;
+  newer?: Manifest; newerAttempt?: number; mutateThenFail?: boolean; conflict?: number; calls: string[];
+  updateIds?: string[];
+  statuses?: string[]; status?: string; interruptAfterEffect?: boolean; driftAfterEffect?: boolean;
+  transitionPending?: boolean; artifactMissing?: boolean; artifactHead?: string; duplicateArtifact?: boolean;
+  historicalAttempt?: number; historicalRepository?: string; expiredArtifact?: boolean; incompleteArtifacts?: boolean;
+  historyMissing?: boolean };
+function fake(state: State): Adapter {
+  const temporaryDirectory = mkdtempSync(join(tmpdir(), "postil-recovery-test-"));
+  const workflow = { id: 11, path: ".github/workflows/deploy.yml" };
+  const run = (id: number, number: number) => ({ id, run_attempt: state.historicalAttempt ?? number,
+    repository: { full_name: state.historicalRepository ?? "postil-dev/postil" },
+    head_repository: { full_name: "postil-dev/postil" },
+    event: "workflow_dispatch", workflow_id: 11, head_sha: id === 100 ? head : state.newer?.workflowHead,
+    status: state.statuses?.shift() ?? state.status ?? "completed", conclusion: "failure" });
+  return { temporaryDirectory, pause: async () => { if (state.transitionPending) {
+    state.transitionPending = false;
+    state.machines[4]!.state = "started";
+  } if (state.interruptAfterEffect) {
+    state.interruptAfterEffect = false; throw Error("runner disappeared");
+  } }, command: async (argv, timeoutMs) => {
+    state.calls.push(argv.slice(0, 3).join(" "));
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 240_000) throw Error("unbounded command");
+    if (argv[0] === "gh" && argv[1] === "api") {
+      const path = argv[2]!;
+      if (path.endsWith("actions/workflows/deploy.yml")) return JSON.stringify(workflow);
+      const attempt = path.match(/actions\/runs\/(\d+)\/attempts\/(\d+)/);
+      if (attempt) return JSON.stringify(run(Number(attempt[1]), Number(attempt[2])));
+      const artifacts = path.match(/actions\/runs\/(\d+)\/artifacts/);
+      if (artifacts) {
+        const id = Number(artifacts[1]);
+        const records = (state.artifactMissing ? [] : [state.manifest, state.newer]).filter((m): m is Manifest => !!m && m.runId === id)
+          .map(m => ({ name: `postil-fleet-recovery-${m.runId}-${m.attempt}`, expired: state.expiredArtifact ?? false,
+            workflow_run: { id: m.runId, head_sha: state.artifactHead ?? m.workflowHead } }));
+        if (state.duplicateArtifact && records[0]) records.push(structuredClone(records[0]));
+        return JSON.stringify({ total_count: records.length + Number(state.incompleteArtifacts ?? false), artifacts: records });
+      }
+      if (/actions\/workflows\/11\/runs/.test(path)) {
+        const runs = state.newer ? [{ id: state.newer.runId, run_attempt: state.newerAttempt ?? state.newer.attempt },
+          { id: state.historyMissing ? 99 : 100, run_attempt: 1 }] :
+          [{ id: state.historyMissing ? 99 : 100, run_attempt: state.newerAttempt ?? 1 }];
+        return JSON.stringify({ total_count: runs.length, workflow_runs: runs });
+      }
+      throw Error(`unexpected GitHub command ${path}`);
+    }
+    if (argv[0] === "gh" && argv[1] === "run" && argv[2] === "download") {
+      const id = Number(argv[3]), name = argv[argv.indexOf("--name") + 1];
+      const m = [state.manifest, state.newer].find(item => item?.runId === id &&
+        name === `postil-fleet-recovery-${item.runId}-${item.attempt}`);
+      if (!m) throw Error("missing artifact");
+      writeFileSync(join(argv[argv.indexOf("--dir") + 1]!, "manifest.json"), JSON.stringify(m));
+      return "";
+    }
+    if (argv[0] === "flyctl" && argv[1] === "machine" && argv[2] === "list") return JSON.stringify(state.machines);
+    if (argv[0] === "flyctl" && argv[1] === "secrets") return JSON.stringify(state.secrets);
+    if (argv[0] === "flyctl" && argv[1] === "volumes") return JSON.stringify([{ id: "vol_test", name: "postil_monitor_state", region: "lhr" }]);
+    if (argv[0] === "flyctl" && argv[1] === "machine" && argv[2] === "exec") {
+      const machine = state.machines.find(item => item.id === argv[3]);
+      if (!machine || machine.state !== "started") throw Error("machine unavailable");
+      return machine.release;
+    }
+    if (argv[0] === "flyctl" && argv[1] === "machine" && argv[2] === "update") {
+      state.updateIds?.push(argv[3]!);
+      if (state.conflict && state.conflict-- > 0) throw Error("conflicting lease");
+      const machine = state.machines.find(item => item.id === argv[3])!;
+      machine.image_ref.digest = sourceImage.split("@")[1]!;
+      machine.config.image = sourceImage;
+      machine.release = sourceSha;
+      machine.state = "started";
+      machine.host_status = "ok";
+      machine.checks[0]!.status = "passing";
+      if (state.driftAfterEffect) {
+        state.driftAfterEffect = false;
+        state.machines[1]!.config.env.PRIVATE_FIXTURE = "drift";
+      }
+      if (state.mutateThenFail) { state.mutateThenFail = false; throw Error("acknowledgement lost"); }
+      return "";
+    }
+    if (argv[0] === "curl") return "postil_private_monitor_heartbeat_fresh 1\npostil_private_monitor_collection_fresh 1\n";
+    throw Error(`unexpected command ${argv[0]}`);
+  } };
+}
+const same = { mode: "same-job" as const, runId: 100, attempt: 1, workflowHead: head };
+const independent = { ...same, mode: "independent" as const };
+function changed(state: State, ids: string[]) {
+  for (const machine of state.machines.filter(item => ids.includes(item.id))) {
+    machine.image_ref.digest = targetImage.split("@")[1]!;
+    machine.config.image = targetImage;
+    machine.release = targetSha;
+  }
+}
+
+describe("durable managed fleet recovery", () => {
+  test("captures and verifies workers and monitor without configured health checks", async () => {
+    const machines = source();
+    for (const machine of machines.filter(item => item.config.metadata.fly_process_group !== "web"))
+      Reflect.deleteProperty(machine, "checks");
+    const manifest = captureManifest({ machines, secrets: structuredClone(secrets),
+      activeIds: machines.map(machine => machine.id), retainedIds: [], runId: 100,
+      attempt: 1, workflowHead: head, runtimeTarget: targetSha, sourceSha, sourceImage, targetImage });
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [] };
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("restored");
+    expect(state.calls.filter(call => call === "flyctl machine update")).toHaveLength(0);
+  });
+
+  test("capture rejects failed or malformed checks and web without checks", () => {
+    for (const [index, checks] of [[0, undefined], [0, [{ status: "critical" }]],
+      [2, [{ status: "critical" }]], [2, null], [4, {}]] as const) {
+      const machines = source();
+      if (checks === undefined) Reflect.deleteProperty(machines[index]!, "checks");
+      else Reflect.set(machines[index]!, "checks", checks);
+      expect(() => captureManifest({ machines, secrets: structuredClone(secrets),
+        activeIds: machines.map(machine => machine.id), retainedIds: [], runId: 100,
+        attempt: 1, workflowHead: head, runtimeTarget: targetSha, sourceSha, sourceImage, targetImage }))
+        .toThrow("source capture is not an admitted homogeneous fleet");
+    }
+  });
+
+  test("manifest contains only closed metadata and hashes raw configuration", () => {
+    const { manifest } = fixture();
+    const output = JSON.stringify(manifest);
+    for (const forbidden of ["raw-environment-value", "PRIVATE_FIXTURE", "credential-value", "tenant-content"])
+      expect(output).not.toContain(forbidden);
+    expect(Object.keys(manifest)).toHaveLength(14);
+    expect(() => validateManifest({ ...manifest, env: { SECRET: "credential-value" } })).toThrow();
+    expect(() => validateManifest({ ...manifest, attempt: 0 })).toThrow();
+    expect(() => validateManifest({ ...manifest, repository: "attacker/fork" })).toThrow();
+  });
+
+  test("generated private configuration and secret values never enter artifact bytes", () => {
+    for (let sequence = 0; sequence < 12; sequence++) {
+      const machines = source();
+      const privateValue = `tenant-private-${randomBytes(16).toString("hex")}`;
+      machines[sequence % 5]!.config.env.PRIVATE_FIXTURE = privateValue;
+      const manifest = captureManifest({ machines, secrets: structuredClone(secrets),
+        activeIds: machines.map(machine => machine.id), retainedIds: [], runId: 100 + sequence,
+        attempt: 1, workflowHead: head, runtimeTarget: targetSha, sourceSha, sourceImage, targetImage });
+      const bytes = JSON.stringify(manifest);
+      expect(bytes).not.toContain(privateValue);
+      expect(bytes).not.toContain("PRIVATE_FIXTURE");
+      expect(bytes).not.toContain("raw-environment-value");
+    }
+  });
+
+  test.each([same, independent])("%s restores partial prefixes including sole monitor", async caller => {
+    for (let prefix = 0; prefix <= 5; prefix++) {
+      const { machines, manifest } = fixture();
+      const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [] };
+      changed(state, machines.slice(0, prefix).map(item => item.id));
+      await expect(restore(fake(state), manifest, caller)).resolves.toBe("restored");
+      expect(state.machines.every(item => item.release === sourceSha && item.image_ref.digest === sourceImage.split("@")[1])).toBe(true);
+    }
+  });
+
+  test("a lost acknowledgement and temporary lease conflict converge from fresh state", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [], mutateThenFail: true, conflict: 1 };
+    changed(state, ["a0", "a4"]);
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("restored");
+    expect(state.calls.filter(call => call === "flyctl machine update").length).toBe(3);
+  });
+
+  test("cancellation after the sole monitor stops restores it before healthy peers", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [], updateIds: [] };
+    changed(state, ["a0"]);
+    state.machines[4]!.state = "stopped";
+    const adapter = fake(state);
+    await expect(restore(adapter, manifest, independent)).resolves.toBe("restored");
+    const updates = state.calls.filter(call => call === "flyctl machine update");
+    expect(updates).toHaveLength(2);
+    expect(state.updateIds).toEqual(["a4", "a0"]);
+    expect(state.machines[4]!.state).toBe("started");
+  });
+
+  test("a newer attempt without a manifest does not supersede historical recovery", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [], newerAttempt: 2 };
+    changed(state, ["a0"]);
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("restored");
+  });
+
+  test("a newer admitted manifest supersedes even the same target", async () => {
+    const { machines, manifest } = fixture();
+    const newer = { ...manifest, runId: 101, attempt: 1, workflowHead: "f".repeat(40) };
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, newer, calls: [] };
+    changed(state, ["a0"]);
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("superseded");
+    expect(state.calls).not.toContain("flyctl machine update");
+  });
+
+  test("a newer attempt of the same run supersedes only after manifest admission", async () => {
+    const { machines, manifest } = fixture();
+    const newer = { ...manifest, attempt: 2 };
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, newer, newerAttempt: 2, calls: [] };
+    changed(state, ["a0"]);
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("superseded");
+    expect(state.calls).not.toContain("flyctl machine update");
+  });
+
+  test("same-job caller owns an in-progress attempt; independent caller requires completion", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [], status: "in_progress" };
+    changed(state, ["a0"]);
+    await expect(authenticate(fake(state), manifest, independent)).rejects.toThrow();
+    await expect(restore(fake(state), manifest, same)).resolves.toBe("restored");
+  });
+
+  test("interruption after a provider effect resumes from the immutable manifest", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [],
+      mutateThenFail: true, interruptAfterEffect: true };
+    changed(state, ["a0", "a4"]);
+    await expect(restore(fake(state), manifest, independent)).rejects.toThrow("runner disappeared");
+    expect(state.machines.filter(item => item.release === sourceSha)).toHaveLength(4);
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("restored");
+  });
+
+  test("provider lease conflict exhausts the finite reconciliation budget without stealing", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [], conflict: 20 };
+    changed(state, ["a0"]);
+    await expect(restore(fake(state), manifest, independent)).rejects.toThrow("bounded recovery reconciliation exhausted");
+    expect(state.machines[0]!.release).toBe(targetSha);
+    expect(state.calls.filter(call => call === "flyctl machine update")).toHaveLength(15);
+  });
+
+  test("configuration drift after an accepted effect halts the next update", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [], driftAfterEffect: true };
+    changed(state, ["a0", "a4"]);
+    await expect(restore(fake(state), manifest, independent)).rejects.toThrow("runtime configuration changed");
+    expect(state.calls.filter(call => call === "flyctl machine update")).toHaveLength(1);
+  });
+
+  test("generated caller, health, transition, lease and interruption sequences converge", async () => {
+    for (const caller of [same, independent]) for (const unhealthy of [false, true])
+      for (const transition of [false, true]) for (const lease of [false, true])
+        for (const interruption of [false, true]) {
+          const { machines, manifest } = fixture();
+          const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [],
+            conflict: Number(lease), mutateThenFail: interruption, interruptAfterEffect: interruption,
+            transitionPending: transition, status: caller.mode === "same-job" ? "in_progress" : "completed" };
+          changed(state, ["a0", "a4"]);
+          if (unhealthy) state.machines[0]!.checks[0]!.status = "critical";
+          if (transition) state.machines[4]!.state = "updating";
+          const adapter = fake(state);
+          if (interruption) await expect(restore(adapter, manifest, caller)).rejects.toThrow("runner disappeared");
+          await expect(restore(adapter, manifest, caller)).resolves.toBe("restored");
+          expect(state.machines.every(machine => machine.release === sourceSha &&
+            machine.image_ref.digest === sourceImage.split("@")[1] && machine.checks[0]!.status === "passing")).toBe(true);
+        }
+  });
+
+  test("invalid provenance and drift cause no updates", async () => {
+    for (const change of ["secret", "volume", "config", "run", "head"] as const) {
+      const { machines, manifest } = fixture();
+      const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [] };
+      changed(state, ["a0"]);
+      if (change === "secret") state.secrets[0]!.digest = "changed";
+      if (change === "volume") state.machines[4]!.config.mounts[0]!.volume = "vol_other";
+      if (change === "config") state.machines[1]!.config.env.PRIVATE_FIXTURE = "drift";
+      const caller = change === "run" ? { ...independent, runId: 9 } :
+        change === "head" ? { ...independent, workflowHead: "0".repeat(40) } : independent;
+      await expect(restore(fake(state), manifest, caller)).rejects.toThrow();
+      expect(state.calls).not.toContain("flyctl machine update");
+    }
+  });
+
+  test("missing, duplicate and wrongly bound artifacts or historical attempts make zero Fly calls", async () => {
+    for (const invalid of ["missing", "duplicate", "head", "attempt", "repository", "expired", "incomplete", "history"] as const) {
+      const { machines, manifest } = fixture();
+      const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [] };
+      changed(state, ["a0"]);
+      if (invalid === "missing") state.artifactMissing = true;
+      if (invalid === "duplicate") state.duplicateArtifact = true;
+      if (invalid === "head") state.artifactHead = "0".repeat(40);
+      if (invalid === "attempt") state.historicalAttempt = 2;
+      if (invalid === "repository") state.historicalRepository = "attacker/fork";
+      if (invalid === "expired") state.expiredArtifact = true;
+      if (invalid === "incomplete") state.incompleteArtifacts = true;
+      if (invalid === "history") state.historyMissing = true;
+      await expect(restore(fake(state), manifest, independent)).rejects.toThrow();
+      expect(state.calls.every(call => !call.startsWith("flyctl"))).toBe(true);
+    }
+  });
+
+  test("an image outside the two admitted immutable references stops before mutation", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [] };
+    state.machines[0]!.image_ref.digest = `sha256:${randomBytes(32).toString("hex")}`;
+    await expect(restore(fake(state), manifest, independent)).rejects.toThrow("outside admitted source and target");
+    expect(state.calls).not.toContain("flyctl machine update");
+  });
+
+  test("completed workflow event and manual fallback bind exact historical attempt", () => {
+    const repository = { full_name: "postil-dev/postil", default_branch: "main" };
+    const event = { action: "completed", repository, workflow_run: {
+      id: 100, run_attempt: 1, status: "completed", head_sha: head, repository, head_repository: repository,
+    } };
+    expect(() => validateCallerEvent(event, independent, "workflow_run", "refs/heads/main")).not.toThrow();
+    for (const invalid of [{ ...event, action: "requested" },
+      { ...event, workflow_run: { ...event.workflow_run, run_attempt: 2 } },
+      { ...event, workflow_run: { ...event.workflow_run, head_sha: "0".repeat(40) } },
+      { ...event, workflow_run: { ...event.workflow_run, head_repository: { full_name: "attacker/fork" } } }])
+      expect(() => validateCallerEvent(invalid, independent, "workflow_run", "refs/heads/main")).toThrow();
+    const dispatch = { repository, inputs: { recovery_run_id: "100", recovery_attempt: "1" } };
+    expect(() => validateCallerEvent(dispatch, independent, "workflow_dispatch", "refs/heads/main")).not.toThrow();
+    expect(() => validateCallerEvent(dispatch, independent, "workflow_dispatch", "refs/heads/feature")).toThrow();
+    expect(() => validateCallerEvent({ ...dispatch, inputs: { recovery_run_id: "101", recovery_attempt: "1" } },
+      independent, "workflow_dispatch", "refs/heads/main")).toThrow();
+  });
+
+  test("workflow binds the recovery queue, attempt inputs, fleet clear and alert resolution", () => {
+    const deploy = parse(readFileSync(".github/workflows/deploy.yml", "utf8"));
+    const monitor = parse(readFileSync(".github/workflows/production-monitor.yml", "utf8"));
+    const recovery = monitor.jobs["release-recovery"];
+    expect(monitor.on.workflow_dispatch.inputs.recovery_run_id.type).toBe("string");
+    expect(monitor.on.workflow_dispatch.inputs.recovery_attempt.type).toBe("string");
+    expect(recovery.concurrency).toEqual({ group: "fly-deploy", queue: "max", "cancel-in-progress": false });
+    expect(recovery["timeout-minutes"]).toBe(40);
+    expect(recovery.permissions.actions).toBe("read");
+    expect(recovery.steps[0].with.ref).toBe("${{ github.event.repository.default_branch }}");
+    const fleet = recovery.steps.find((step: any) => step.id === "fleet");
+    expect(fleet.run).toBe("bun scripts/restore-managed-fleet.ts independent");
+    expect(fleet.if).toContain("always() && !cancelled()");
+    expect(fleet.if).not.toContain("steps.preparation");
+    expect(recovery.outputs["fleet-clear"]).toContain("steps.fleet.outputs.fleet-clear");
+    expect(monitor.jobs["resolve-release-recovery"].if).toContain("outputs.fleet-clear == 'true'");
+    expect(monitor.jobs["resolve-release-recovery"].if).toContain("needs.release-recovery.result == 'success'");
+    expect(monitor.jobs["resolve-release-recovery"].if).not.toContain("outputs.clear");
+    const steps = deploy.jobs.deploy.steps;
+    const rollback = steps.find((step: any) => step.id === "rollback");
+    expect(rollback.if).toContain("always()");
+    expect(rollback.if).toContain("steps.deploy.outcome == 'cancelled'");
+    expect(rollback.if).toContain("steps.activate.outcome == 'cancelled'");
+    const upload = steps.find((step: any) => step.name === "Persist fleet recovery manifest before replacement");
+    expect(upload.uses).toBe("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02");
+    expect(upload.with.name).toContain("github.run_attempt");
+    expect(steps.findIndex((step: any) => step.name === "Read back exact persisted fleet recovery manifest"))
+      .toBeLessThan(steps.findIndex((step: any) => step.id === "deploy"));
+  });
+});

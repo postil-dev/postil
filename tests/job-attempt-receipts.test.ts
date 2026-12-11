@@ -129,11 +129,12 @@ describe.skipIf(!port)("disposable PostgreSQL receipt SQL", () => {
     expect(await closeClaim(a, "interrupted", true)).toBe(true);
     const b = (await claim(j))!; const rb = await review(b);
     expect(b.ordinal).toBe(a.ordinal); expect(b.id).not.toBe(a.id);
-    expect(await stage(b, rb)).toBe(1);
+    // A staged review keeps its immutable recovery identity across a new claim.
+    expect(await stage(b, rb)).toBe(0);
     expect(await stage(a, ra)).toBe(0);
     expect(await closeClaim(a, "succeeded")).toBe(false);
     expect((await query("SELECT staged_review_id::text,active_claim_receipt_id::text,payload FROM jobs WHERE id=$1::bigint", [j]))[0])
-      .toEqual({ staged_review_id: rb.id, active_claim_receipt_id: b.id, payload: { recoveryReviewId: Number(rb.id) } });
+      .toEqual({ staged_review_id: ra.id, active_claim_receipt_id: b.id, payload: { recoveryReviewId: Number(ra.id) } });
     // The genuine historical review can retain its own observation under A.
     expect((await observe(a, ra, "staged")).length).toBe(1);
     expect(await stage(a, rb)).toBe(0);

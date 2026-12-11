@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 
 import { getDb, getPool } from "@/lib/db";
+import { captureDiagnosticBestEffort } from "@/lib/diagnostic-archive";
 import { getInstallationToken } from "@/lib/github/app-auth";
 import { verifyLiveGithubAdmin } from "@/lib/github/approval-actor";
 import { getPullRequestReviewContext } from "@/lib/github/checks";
@@ -376,6 +377,13 @@ export async function reconcileReviewFeedback(
       version: 1, repository: repository.fullName, prNumber: payload.prNumber,
       headSha: observed.headSha, threads: threads.sort((left, right) => left.rootCommentId - right.rootCommentId),
     };
+    for (const thread of reviewFeedback.threads) {
+      for (const comment of thread.comments) {
+        void captureDiagnosticBestEffort({ organizationId: repository.orgId,
+          githubRepositoryId: repository.githubRepoId }, "thread_reply",
+          `github:${comment.commentId}`, comment);
+      }
+    }
     const digest = reviewFeedbackDigest(reviewFeedback);
     const live = await getPullRequestReviewContext(token, repository.fullName, payload.prNumber, signal);
     signal.throwIfAborted();

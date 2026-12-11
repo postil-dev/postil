@@ -22,7 +22,8 @@ import {
   providerModeMatchesRepositoryAccess,
 } from "@/lib/private-repository-entitlement";
 import { getSealingKey, unseal } from "@/lib/crypto/seal";
-import { getDb, getPool, schema, type Database } from "@/lib/db";
+import { captureDiagnosticBestEffort, diagnosticGeneration, recordDiagnosticFailure } from "@/lib/diagnostic-archive";
+import { getDb, getDiagnosticPool, getPool, schema, type Database } from "@/lib/db";
 import {
   hostedInferenceAvailable,
   hostedInferenceEnabled,
@@ -553,6 +554,10 @@ export class ReviewLogWriter {
   constructor(private readonly reviewId: number) {
     this.timer = setInterval(() => void this.flush(), REVIEW_LOG_FLUSH_MS);
     this.timer.unref?.();
+    const releaseSha = optionalEnv("POSTIL_RELEASE_SHA");
+    if (releaseSha && /^[0-9a-f]{40}$/.test(releaseSha)) {
+      this.line(`postil worker release ${releaseSha}`);
+    }
   }
 
   setSensitiveValues(values: string[]): void {
@@ -1046,6 +1051,41 @@ export async function resumeStagedReviewCompletion(input: {
         usageAccountingComplete: parsed.data.usageAccountingComplete === true,
       } : undefined,
     });
+    if (installation.orgId != null) {
+      const generation = await diagnosticGeneration(installation.orgId).catch(() => null);
+      if (generation != null) await captureTerminalReviewEvidence({
+        organizationId: installation.orgId, githubRepositoryId: payload.githubRepoId,
+        reviewId: stagedReview.id, reviewPublicId: stagedReview.publicId, generation,
+      });
+    }
+  }
+}
+
+async function captureTerminalReviewEvidence(identity: {
+  organizationId: number; githubRepositoryId: number; reviewId: number;
+  reviewPublicId: string; generation: number;
+}): Promise<void> {
+  let failedKind: "review_outcome" | "review_log" = "review_outcome";
+  try {
+    const archive = getDiagnosticPool();
+    const terminal = await archive.query({
+      text: `SELECT status,envelope,error_message,finished_at FROM reviews
+        WHERE id=$1 AND status IN ('completed','failed')`,
+      values: [identity.reviewId],
+    });
+    if (terminal.rowCount !== 1) return;
+    await captureDiagnosticBestEffort(identity, "review_outcome",
+      `${identity.reviewId}:terminal`, terminal.rows[0]);
+    failedKind = "review_log";
+    const logs = await archive.query({
+      text: `SELECT seq,line,at FROM review_logs WHERE review_id=$1
+        ORDER BY seq DESC LIMIT 64`,
+      values: [identity.reviewId],
+    });
+    await captureDiagnosticBestEffort(identity, "review_log",
+      `${identity.reviewId}:terminal-logs`, { lines: logs.rows.reverse() });
+  } catch {
+    await recordDiagnosticFailure(identity, failedKind);
   }
 }
 
@@ -1418,6 +1458,18 @@ export async function runReviewJob(
   let gateEnabled = false;
   let cliVersion = "unavailable";
   let largeReviewProxy: LargeReviewProviderProxy | undefined;
+  const diagnosticEpoch = installation.orgId == null
+    ? null : await diagnosticGeneration(installation.orgId).catch(() => null);
+  const pendingCaptures = new Set<Promise<void>>();
+  const capture = (kind: Parameters<typeof captureDiagnosticBestEffort>[1],
+    sequence: string, content: unknown) => {
+    if (diagnosticEpoch == null || installation.orgId == null) return;
+    const pending = captureDiagnosticBestEffort({ organizationId: installation.orgId,
+      githubRepositoryId: payload.githubRepoId, reviewId, reviewPublicId: publicId,
+      generation: diagnosticEpoch }, kind, sequence, content);
+    pendingCaptures.add(pending);
+    void pending.finally(() => pendingCaptures.delete(pending));
+  };
   const leaseAbortController = new AbortController();
   const reviewSignal = signal
     ? AbortSignal.any([signal, leaseAbortController.signal])
@@ -1801,6 +1853,9 @@ export async function runReviewJob(
       throw new Error("POSTIL_PROVIDER_ADDRESS_FAMILY must be auto or ipv4");
     }
     const activeLargeReviewProxy = await startLargeReviewProviderProxy({
+      captureDiagnostic: (kind, sequence, content) => {
+        capture(kind, `${reviewId}:${sequence}`, redactSecrets(JSON.stringify(content), sensitiveValues));
+      },
       upstreamApiBase: llm.apiBase,
       apiFormat: llm.apiFormat,
       additionalAuthHeader: llm.apiAuthHeader,
@@ -1854,12 +1909,18 @@ export async function runReviewJob(
       throw new TerminalReviewError(PUBLICATION_INELIGIBLE_MESSAGE);
     }
     reviewLog.line("postil CLI spawned");
+    capture("review_input", `${reviewId}:input`, { headSha: payload.headSha, baseSha: payload.baseSha,
+        feedback: payload.reviewFeedback ?? null, configurationSha256 });
     cliStarted = true;
     const result = await runCli(args, cliEnv, workDir, {
       onStderrLine: (line) => reviewLog.line(`[stderr] ${line}`),
       signal: reviewSignal,
       preserveOutputOnInterrupt: true,
     });
+    capture("review_outcome", `${reviewId}:cli`, { exitCode: result.exitCode,
+        stdout: redactSecrets(result.stdout, sensitiveValues),
+        stderr: redactSecrets(result.stderr, sensitiveValues),
+        timedOut: result.timedOut, interrupted: result.interrupted });
     reviewLog.line(
       `postil CLI exited with code ${result.exitCode}${result.timedOut ? " after timeout" : ""}${result.interrupted ? " during worker interruption" : ""}`,
     );
@@ -2239,6 +2300,8 @@ export async function runReviewJob(
       : undefined;
     const message = redactSecrets(err, sensitiveValues);
     reviewLog.line(`review failed: ${message}`);
+    capture("provider_error", `${reviewId}:worker-failure`, { message,
+        envelope: failedAttemptEnvelope ?? null });
     const failedRows = await db.transaction(async (tx) => {
       const rows = await failHostedReviewAttempt(tx, {
         reviewId,
@@ -2344,6 +2407,12 @@ export async function runReviewJob(
           () => undefined,
         );
       await reviewLog.close();
+      if (diagnosticEpoch != null) {
+        await Promise.allSettled([...pendingCaptures]);
+        await captureTerminalReviewEvidence({ organizationId: installation.orgId!,
+          githubRepositoryId: payload.githubRepoId, reviewId, reviewPublicId: publicId,
+          generation: diagnosticEpoch });
+      }
     }
   }
 }

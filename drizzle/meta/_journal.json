@@ -446,8 +446,22 @@
     {
       "idx": 63,
       "version": "7",
-      "when": 1792355455226,
-      "tag": "0064_job_attempt_receipts",
+      "when": 1796040000000,
+      "tag": "0064_scoped_diagnostic_archive",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1796900000000,
+      "tag": "0065_ilert_canary_alert_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1797000000000,
+      "tag": "0066_job_attempt_receipts",
       "breakpoints": true
     }
   ]

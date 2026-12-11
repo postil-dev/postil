@@ -4,6 +4,7 @@ import {
   appendPreparedReceiptBatch, prepareClosedJobReceipts, prepareReviewObservation, transactionReceiptClient,
 } from "@/lib/job-attempt-receipts";
 import { getDb, getPool, schema, type Database } from "@/lib/db";
+import { expireDiagnostics } from "@/lib/diagnostic-archive";
 import { scheduleCustomerNotificationEmailJobs } from "@/lib/customer-notification-email";
 import { pruneExpiredCustomerNotifications } from "@/lib/customer-notifications";
 import { checkRunExternalId } from "@/lib/github/checks";
@@ -332,6 +333,9 @@ export async function watchdogPass(
     findingFeedbackDigestPeriodEnd(now),
   );
   await scheduleReviewFeedbackReconciliationJobs(pool, now);
+  await expireDiagnostics().catch(() => {
+    console.error("diagnostic archive expiry failed");
+  });
   if (scheduledFeedbackReconciliations > 0) {
     console.log(`[finding feedback] scheduled=${scheduledFeedbackReconciliations}`);
   }
