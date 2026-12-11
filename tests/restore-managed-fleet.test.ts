@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
-import { authenticate, captureManifest, restore, validateCallerEvent, validateManifest, type Adapter, type Manifest } from "../scripts/restore-managed-fleet";
+import { authenticate, captureManifest, restore, workerReady, validateCallerEvent, validateManifest, type Adapter, type Manifest } from "../scripts/restore-managed-fleet";
 
 const sourceSha = "a".repeat(40), targetSha = "b".repeat(40), head = "c".repeat(40);
 process.env.METRICS_API_KEY = "fixture-only";
@@ -30,6 +30,7 @@ function fixture() {
 type State = { machines: ReturnType<typeof source>; secrets: typeof secrets; manifest: Manifest;
   newer?: Manifest; newerAttempt?: number; mutateThenFail?: boolean; conflict?: number; calls: string[];
   updateIds?: string[];
+  unreadyWorkers?: string[]; unreadyAfterUpdate?: string[];
   statuses?: string[]; status?: string; interruptAfterEffect?: boolean; driftAfterEffect?: boolean;
   transitionPending?: boolean; artifactMissing?: boolean; artifactHead?: string; duplicateArtifact?: boolean;
   historicalAttempt?: number; historicalRepository?: string; expiredArtifact?: boolean; incompleteArtifacts?: boolean;
@@ -86,6 +87,9 @@ function fake(state: State): Adapter {
     if (argv[0] === "flyctl" && argv[1] === "machine" && argv[2] === "exec") {
       const machine = state.machines.find(item => item.id === argv[3]);
       if (!machine || machine.state !== "started") throw Error("machine unavailable");
+      if (argv[4]?.includes("service_heartbeats")) return JSON.stringify({
+        ready: !state.unreadyWorkers?.includes(machine.id), release: machine.release,
+      });
       return machine.release;
     }
     if (argv[0] === "flyctl" && argv[1] === "machine" && argv[2] === "update") {
@@ -98,6 +102,8 @@ function fake(state: State): Adapter {
       machine.state = "started";
       machine.host_status = "ok";
       machine.checks[0]!.status = "passing";
+      if (state.unreadyAfterUpdate?.includes(machine.id))
+        state.unreadyWorkers = [...(state.unreadyWorkers ?? []), machine.id];
       if (state.driftAfterEffect) {
         state.driftAfterEffect = false;
         state.machines[1]!.config.env.PRIVATE_FIXTURE = "drift";
@@ -131,6 +137,55 @@ function releaseMachine(imageRef = targetImage) {
 }
 
 describe("durable managed fleet recovery", () => {
+  test.each(["ready", "wrong-process", "previous-boot", "stale", "restarted", "wrong-release"] as const)(
+    "the runtime readiness program rejects %s heartbeat evidence except the current live process", async scenario => {
+      let emitted: any;
+      const adapter: Adapter = { temporaryDirectory: "unused", pause: async () => {}, command: async argv => {
+        const program = argv[4]!.slice("bun -e '".length, -1).replaceAll("'\\''", "'");
+        let statReads = 0;
+        const fs = { readdirSync: () => ["10"], readFileSync: (path: string) => {
+          if (path.endsWith("cmdline")) return "bun\0src/worker/index.ts\0";
+          if (path === "/proc/uptime") return "20 20";
+          if (path.endsWith("stat")) return "10 (bun) " + Array.from({ length: 20 }, (_, i) =>
+            i === 19 ? String(scenario === "restarted" && statReads++ > 0 ? 200 : 100) : "0").join(" ");
+          throw Error("unexpected read");
+        } };
+        class Client {
+          async connect() {} async end() {}
+          async query() { return { rows: [{ instance_id: scenario === "wrong-process" ? "fixture-other-10-uuid" : "fixture-host-10-uuid",
+            observed_ms: Date.now() - (scenario === "previous-boot" ? 25_000 : scenario === "stale" ? 60_000 : 0),
+            age: scenario === "stale" ? 60 : 0 }] }; }
+        }
+        const modules: Record<string, unknown> = { "node:fs": fs, "node:os": { hostname: () => "fixture-host" },
+          "node:child_process": { execFileSync: () => Buffer.from("100\n") }, pg: { Client } };
+        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        await new AsyncFunction("require", "process", "console", "Bun", program)(
+          (name: string) => modules[name], { env: { POSTIL_RELEASE_SHA: scenario === "wrong-release" ? targetSha : sourceSha } },
+          { log: (text: string) => { emitted = JSON.parse(text); } }, { sleep: async () => {} });
+        return JSON.stringify(emitted);
+      } };
+      expect(await workerReady(adapter, source()[2]!, sourceSha)).toBe(scenario === "ready");
+      expect(emitted.ready).toBe(scenario === "ready");
+    });
+
+  test.each([same, independent])("%s preserves the working worker when its replacement never becomes ready", async caller => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [],
+      updateIds: [], unreadyAfterUpdate: ["a2"] };
+    changed(state, ["a2", "a3"]);
+    await expect(restore(fake(state), manifest, caller)).rejects.toThrow("worker");
+    expect(state.updateIds).toEqual(["a2"]);
+    expect(state.machines[3]!.release).toBe(targetSha);
+  });
+
+  test("does not report recovery success while a source worker has no ready heartbeat", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [],
+      updateIds: [], unreadyWorkers: ["a2"] };
+    await expect(restore(fake(state), manifest, independent)).rejects.toThrow("worker");
+    expect(state.updateIds).toEqual([]);
+  });
+
   test("source capture excludes an admitted release command from the immutable manifest", () => {
     for (const admittedImage of [sourceImage, targetImage]) {
       const machines = [...source(), releaseMachine(admittedImage)];

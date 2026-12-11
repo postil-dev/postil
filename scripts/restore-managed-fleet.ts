@@ -330,6 +330,52 @@ async function release(adapter: Adapter, machine: Machine): Promise<string | nul
   }
   return null;
 }
+export async function workerReady(adapter: Adapter, machine: Machine, expectedRelease: string): Promise<boolean> {
+  // The heartbeat loop starts after startup checks and claim-loop entry. Match
+  // the live PID and its start time so a previous boot cannot satisfy readiness.
+  const program = `const fs=require("node:fs"),os=require("node:os");
+const {execFileSync}=require("node:child_process"),{Client}=require("pg");
+let c,ready=false;
+const release=process.env.POSTIL_RELEASE_SHA;
+try {
+ if(release!==${JSON.stringify(expectedRelease)})throw Error();
+ const pids=fs.readdirSync("/proc").filter(p=>/^[0-9]+$/.test(p)).filter(p=>{
+  try{return fs.readFileSync("/proc/"+p+"/cmdline","utf8").split("\\0")
+    .some(a=>a==="src/worker/index.ts"||a==="/app/src/worker/index.ts")}catch{return false}
+ });
+ if(pids.length!==1)throw Error();
+ const pid=pids[0],statPath="/proc/"+pid+"/stat";
+ const started=()=>{const s=fs.readFileSync(statPath,"utf8");return s.slice(s.lastIndexOf(")")+2).trim().split(/\\s+/)[19]};
+ const ticks=started(),hz=Number(execFileSync("getconf",["CLK_TCK"],{timeout:1000,stdio:["ignore","pipe","ignore"]}).toString().trim());
+ if(!Number.isSafeInteger(hz)||hz<=0||!Number.isSafeInteger(Number(ticks))||Number(ticks)<=0)throw Error();
+ const uptime=Number(fs.readFileSync("/proc/uptime","utf8").split(" ")[0]);
+ if(!Number.isFinite(uptime)||uptime<=0)throw Error();
+ const startedAt=Date.now()-uptime*1000+Number(ticks)*1000/hz,prefix=os.hostname()+"-"+pid+"-";
+ c=new Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:1000,
+  options:"-c default_transaction_read_only=on -c statement_timeout=750ms -c lock_timeout=100ms"});
+ await c.connect();
+ for(let n=0;n<10;n++){
+  const r=(await c.query({text:"SELECT instance_id,extract(epoch FROM observed_at)*1000 AS observed_ms,extract(epoch FROM clock_timestamp()-observed_at) AS age FROM service_heartbeats WHERE component='worker'",query_timeout:1000})).rows[0];
+  if(r&&r.instance_id.startsWith(prefix)&&Number(r.observed_ms)>=startedAt&&Number(r.age)>=0&&Number(r.age)<=45&&started()===ticks){ready=true;break}
+  if(n<9)await Bun.sleep(1000);
+ }
+}catch{}finally{await c?.end().catch(()=>{})}
+console.log(JSON.stringify({ready,release}));`;
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  try {
+    const result = json(await adapter.command(["flyctl", "machine", "exec", machine.id,
+      `bun -e ${quote(program)}`, "--app", "postil-web", "--timeout", "25"], 30_000));
+    return result.ready === true && result.release === expectedRelease;
+  } catch { return false; }
+}
+async function readyPeer(adapter: Adapter, active: Machine[], candidate: Machine, manifest: Manifest): Promise<boolean> {
+  for (const peer of active) {
+    if (peer.id === candidate.id || peer.config.metadata.fly_process_group !== candidate.config.metadata.fly_process_group || !healthy(peer)) continue;
+    if (peer.config.metadata.fly_process_group !== "worker" ||
+        await workerReady(adapter, peer, image(peer) === manifest.sourceImage ? manifest.sourceSha : manifest.runtimeTarget)) return true;
+  }
+  return false;
+}
 async function collection(adapter: Adapter): Promise<void> {
   const key = process.env.METRICS_API_KEY;
   if (!key || /[\r\n"\\]/.test(key)) fail("metrics credential is unavailable");
@@ -353,6 +399,8 @@ export async function restore(adapter: Adapter, manifest: Manifest, caller: Call
       if (finalActive.some(machine => image(machine) !== manifest.sourceImage || !healthy(machine))) continue;
       for (const machine of finalActive) if (await release(adapter, machine) !== manifest.sourceSha)
         fail("source runtime SHA is not restored");
+      for (const machine of finalActive.filter(item => item.config.metadata.fly_process_group === "worker"))
+        if (!await workerReady(adapter, machine, manifest.sourceSha)) fail("source worker readiness is not restored");
       let collected = false;
       for (let probe = 0; probe < 10; probe++) {
         try { await collection(adapter); collected = true; break; }
@@ -370,8 +418,8 @@ export async function restore(adapter: Adapter, manifest: Manifest, caller: Call
       continue;
     }
     if (healthy(candidate) && candidate.config.metadata.fly_process_group !== "monitor" &&
-        !active.some(peer => peer.id !== candidate.id && peer.config.metadata.fly_process_group === candidate.config.metadata.fly_process_group && healthy(peer)))
-      fail("healthy machine has no healthy same-group peer");
+        !await readyPeer(adapter, active, candidate, manifest))
+      fail("healthy machine has no ready same-group peer worker or web");
     const currentRelease = await release(adapter, candidate);
     if ((healthy(candidate) && currentRelease === null) ||
         (currentRelease !== null && currentRelease !== manifest.sourceSha && currentRelease !== manifest.runtimeTarget))
@@ -383,8 +431,8 @@ export async function restore(adapter: Adapter, manifest: Manifest, caller: Call
     if (latest.state !== "started" && latest.state !== "stopped") { await adapter.pause(10_000); continue; }
     const freshActive = fresh.filter(machine => manifest.active.some(member => member.id === machine.id));
     if (healthy(latest) && latest.config.metadata.fly_process_group !== "monitor" &&
-        !freshActive.some(peer => peer.id !== latest.id && peer.config.metadata.fly_process_group === latest.config.metadata.fly_process_group && healthy(peer)))
-      fail("healthy machine lost its healthy same-group peer");
+        !await readyPeer(adapter, freshActive, latest, manifest))
+      fail("healthy machine lost its ready same-group peer worker or web");
     const config = structuredClone(latest.config);
     config.image = manifest.sourceImage;
     const path = join(adapter.temporaryDirectory, `postil-restore-${candidate.id}.json`);
