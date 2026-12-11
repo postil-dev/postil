@@ -23,6 +23,7 @@ describe("GET /api/github/setup", () => {
     expect(response.headers.get("set-cookie")).toContain(
       "postil_setup_installation=146332124",
     );
+    expect(response.headers.get("set-cookie")).toContain("postil_setup_action=install");
     expect(response.headers.get("set-cookie")).toContain("HttpOnly");
     expect(response.headers.get("set-cookie")).toContain("SameSite=lax");
   });
@@ -38,6 +39,7 @@ describe("GET /api/github/setup", () => {
 
     expect(response.status).toBe(303);
     expect(response.headers.get("location")).toBe("https://postil.dev/api/auth/login");
+    expect(response.headers.get("set-cookie")).not.toContain("postil_setup_action=install");
   });
 
   test("returns incomplete callbacks to the install page", async () => {

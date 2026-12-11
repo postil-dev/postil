@@ -29,6 +29,8 @@ const sessionCalls: Array<{
 const requestedUrls: string[] = [];
 let githubResponses: Array<Response | Error> = [];
 let setupOrgSlug: string | undefined;
+let onboardingConfirmedAt: Date | null = null;
+let onboardingAdmin = true;
 
 mock.module("@/lib/db", () => ({
   ...dbModule,
@@ -84,6 +86,8 @@ beforeEach(() => {
   requestedUrls.length = 0;
   githubResponses = [];
   setupOrgSlug = undefined;
+  onboardingConfirmedAt = null;
+  onboardingAdmin = true;
   globalThis.fetch = (async (input: string | URL | Request) => {
     requestedUrls.push(
       typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
@@ -234,6 +238,29 @@ describe("GET /api/auth/callback", () => {
     );
   });
 
+  test("opens residency onboarding after an unconfirmed first install", async () => {
+    setupOrgSlug = "setup-org";
+    githubResponses = [jsonResponse({ access_token: "user-access-token" }), githubUserResponse(), jsonResponse([])];
+    const response = await GET(callbackRequest("postil_setup_installation=146332124; postil_setup_action=install"));
+    expect(response.headers.get("location")).toBe("https://postil.dev/orgs/setup-org/onboarding");
+  });
+
+  test("returns a confirmed installation to its dashboard", async () => {
+    setupOrgSlug = "setup-org";
+    onboardingConfirmedAt = new Date();
+    githubResponses = [jsonResponse({ access_token: "user-access-token" }), githubUserResponse(), jsonResponse([])];
+    const response = await GET(callbackRequest("postil_setup_installation=146332124; postil_setup_action=install"));
+    expect(response.headers.get("location")).toBe("https://postil.dev/orgs/setup-org");
+  });
+
+  test("does not send a member to the admin-only onboarding page", async () => {
+    setupOrgSlug = "setup-org";
+    onboardingAdmin = false;
+    githubResponses = [jsonResponse({ access_token: "user-access-token" }), githubUserResponse(), jsonResponse([])];
+    const response = await GET(callbackRequest("postil_setup_installation=146332124; postil_setup_action=install"));
+    expect(response.headers.get("location")).toBe("https://postil.dev/orgs/setup-org");
+  });
+
   test("returns to a safe protected path after authorization", async () => {
     githubResponses = [
       jsonResponse({ access_token: "user-access-token" }),
@@ -265,7 +292,7 @@ describe("GET /api/auth/callback", () => {
 
     const response = await GET(
       callbackRequest(
-        "postil_oauth_return_to=%2Forgs%2Fexample-org%2Fruns%2F11111111-2222-4333-8444-555555555555%3Ftab%3Dfindings; postil_setup_installation=146332124",
+        "postil_oauth_return_to=%2Forgs%2Fexample-org%2Fruns%2F11111111-2222-4333-8444-555555555555%3Ftab%3Dfindings; postil_setup_installation=146332124; postil_setup_action=install",
       ),
     );
 
@@ -358,6 +385,11 @@ function assertMembershipFailure(response: Response): void {
 
 function fakeDb(): any {
   const chain = {
+    select() { return chain; },
+    from() { return chain; },
+    innerJoin() { return chain; },
+    where() { return chain; },
+    limit() { return Promise.resolve(onboardingAdmin ? [{ confirmedAt: onboardingConfirmedAt }] : []); },
     insert() {
       return chain;
     },

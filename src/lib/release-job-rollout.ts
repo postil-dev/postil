@@ -487,6 +487,29 @@ const REVIEWED_JOB_ATTEMPT_RECEIPTS_MIGRATION = {
   hash: "7a24375b4a2e4db4f018a665641ff4e04d9de722d5379db96353318c96e19163",
 } as const;
 
+const REVIEWED_ORGANIZATION_RESIDENCY_MIGRATION = {
+  folderMillis: 1797100000000,
+  hash: "b3979f78a1e98025f4a9c23b191fc8fa16c9a76e51252e61e70872f1d73eff28",
+} as const;
+
+/** Apply the additive organization preference after attempt receipts. */
+export async function applyReviewedOrganizationResidencyMigration(
+  pool: Pool, sourceReleaseSha: string, releaseSha: string, protocol: string,
+  migrations: readonly ManagedReleaseMigrationIdentity[], source: string,
+  options: { dryRun?: boolean } = {},
+): Promise<boolean> {
+  checkedMigrationIdentities(migrations);
+  const predecessor = migrations.filter((migration) =>
+    migration.folderMillis < REVIEWED_ORGANIZATION_RESIDENCY_MIGRATION.folderMillis
+  ).sort((left, right) => right.folderMillis - left.folderMillis)[0];
+  if (predecessor?.folderMillis !== REVIEWED_JOB_ATTEMPT_RECEIPTS_MIGRATION.folderMillis ||
+      predecessor.hash !== REVIEWED_JOB_ATTEMPT_RECEIPTS_MIGRATION.hash) {
+    throw new Error("residency migration requires the reviewed attempt receipts predecessor");
+  }
+  return applyExactReviewedMigration(pool, sourceReleaseSha, releaseSha, protocol,
+    migrations, source, REVIEWED_ORGANIZATION_RESIDENCY_MIGRATION, options);
+}
+
 /** Apply attempt receipts only after the reviewed alert key schema. */
 export async function applyReviewedJobAttemptReceiptsMigration(
   pool: Pool, sourceReleaseSha: string, releaseSha: string, protocol: string,

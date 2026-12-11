@@ -18,6 +18,7 @@ import {
 } from "@/lib/byok-provider";
 import { getSealingKey, seal, unseal } from "@/lib/crypto/seal";
 import { getDb, getPool, schema } from "@/lib/db";
+import { parseDataResidency } from "@/lib/data-residency";
 import { hostedInferenceAvailable } from "@/lib/env";
 import { lockOrganizationGateMode } from "@/lib/gate-mode";
 import { DEFAULT_ORGANIZATION_NOTIFICATION_PREFERENCES } from "@/lib/organization-notification-preferences";
@@ -55,6 +56,25 @@ import {
 export interface OrgSettingsActionState {
   status: "error" | "success";
   message: string;
+}
+
+export async function saveDataResidency(
+  _previousState: OrgSettingsActionState | null,
+  formData: FormData,
+): Promise<OrgSettingsActionState> {
+  const slug = formData.get("slug");
+  const residency = parseDataResidency(formData.get("dataResidency"));
+  if (typeof slug !== "string" || !slug || !residency) {
+    return { status: "error", message: "Choose EU or US and try again." };
+  }
+  const { orgId } = await requireAdmin(slug);
+  await getDb().update(schema.organizations).set({
+    dataResidency: residency,
+    dataResidencyConfirmedAt: new Date(),
+  }).where(eq(schema.organizations.id, orgId));
+  revalidatePath(`/orgs/${slug}/settings`);
+  revalidatePath(`/orgs/${slug}/onboarding`);
+  return { status: "success", message: "Preference saved. Storage placement has not changed." };
 }
 
 export type ConfigProbeRefreshState =

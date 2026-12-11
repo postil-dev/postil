@@ -10,6 +10,7 @@ import {
   applyReviewedFeedbackControlMigration,
   applyReviewedIlertCanaryAlertKeyMigration,
   applyReviewedJobAttemptReceiptsMigration,
+  applyReviewedOrganizationResidencyMigration,
   applyReviewedMonitoringDeliveryMigration,
   type ManagedReleaseMigrationIdentity,
   prepareCompatibleManagedRelease,
@@ -191,6 +192,7 @@ export async function prepareReviewedAdditiveMigration(
       { apply: applyReviewedDiagnosticArchiveMigration, file: "0064_scoped_diagnostic_archive.sql" },
       { apply: applyReviewedIlertCanaryAlertKeyMigration, file: "0065_ilert_canary_alert_key.sql" },
       { apply: applyReviewedJobAttemptReceiptsMigration, file: "0066_job_attempt_receipts.sql" },
+      { apply: applyReviewedOrganizationResidencyMigration, file: "0067_organization_data_residency.sql" },
     ].map((step, index, steps) => {
       const through = migrations.slice(0, migrations.length - (steps.length - 1 - index));
       return { ...step, through, identity: through.at(-1) };
@@ -216,6 +218,9 @@ export async function prepareReviewedAdditiveMigration(
     }
     if (applied[4] && !applied[3]) {
       throw new Error("reviewed attempt receipts migration is missing its alert key predecessor");
+    }
+    if (applied[5] && !applied[4]) {
+      throw new Error("reviewed residency migration is missing its attempt receipts predecessor");
     }
     // Journaled steps are complete. Only later steps apply in order, so a
     // retry never presents an already recorded migration to its predecessor.

@@ -7,6 +7,7 @@ import {
   REQUESTED_PATH_HEADER,
 } from "@/lib/oauth";
 import { SESSION_COOKIE, verifySessionToken } from "@/lib/session-token";
+import { guardRegionalIngress } from "@/lib/regional-ingress";
 import {
   isPublicTelemetryPath,
   publicTelemetryProperties,
@@ -24,6 +25,9 @@ const relayRateWindows = new Map<string, { count: number; startedAt: number }>()
  * session row itself is checked in the page, which redirects on expiry.
  */
 export async function middleware(request: NextRequest, event: NextFetchEvent) {
+  const regionalResponse = guardRegionalIngress(request);
+  if (regionalResponse) return regionalResponse;
+
   const relayResponse = guardPostHogIngestionRelay(request);
   if (relayResponse) return relayResponse;
 
