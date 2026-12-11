@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import {
   GITHUB_SETUP_INSTALLATION_COOKIE,
+  GITHUB_SETUP_ACTION_COOKIE,
   publicOrigin,
 } from "@/lib/oauth";
 
@@ -38,5 +39,13 @@ export async function GET(request: Request): Promise<NextResponse> {
     maxAge: 600,
     path: "/",
   });
+  if (url.searchParams.get("setup_action") === "install") {
+    response.cookies.set(GITHUB_SETUP_ACTION_COOKIE, "install", {
+      httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production",
+      maxAge: 600, path: "/",
+    });
+  } else {
+    response.cookies.delete(GITHUB_SETUP_ACTION_COOKIE);
+  }
   return response;
 }

@@ -228,11 +228,35 @@ const {
   revokeFindingDismissalWithState,
   saveBillingContact,
   saveNotificationPreferences,
+  saveDataResidency,
   saveOrgConfigFallbacks,
   saveOrgInferenceSettings,
   setOrgGateEnabled,
   setOrgSharedConfigEnabled,
 } = orgSettingsActions;
+
+describe("organization data residency", () => {
+  test("saves an explicit region for an admin", async () => {
+    const form = new FormData();
+    form.set("slug", "acme");
+    form.set("dataResidency", "us");
+    expect(await saveDataResidency(null, form)).toMatchObject({ status: "success" });
+    expect(updatedValues).toMatchObject({ dataResidency: "us" });
+    expect(updatedValues?.dataResidencyConfirmedAt).toBeInstanceOf(Date);
+  });
+
+  test("rejects invalid input and a non-admin member", async () => {
+    const form = new FormData();
+    form.set("slug", "acme");
+    form.set("dataResidency", "uk");
+    expect(await saveDataResidency(null, form)).toMatchObject({ status: "error" });
+    expect(updatedValues).toBeNull();
+    form.set("dataResidency", "eu");
+    memberRows = [{ role: "member" }];
+    await expect(saveDataResidency(null, form)).rejects.toThrow("admin");
+    expect(updatedValues).toBeNull();
+  });
+});
 
 function fakeDb() {
   return {
