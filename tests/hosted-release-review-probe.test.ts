@@ -196,6 +196,28 @@ describe("owned hosted release review probe", () => {
     expect(wrongRuntime.rerequests).toBe(0);
   });
 
+  test("three source-worker claims leave room for a completed target review", async () => {
+    const accepted = await simulate([
+      [row(101, { release_match: false })],
+      [row(102, { release_match: false, status: "failed", no_error: false })],
+      [row(103, { release_match: false })],
+      [row(104)],
+    ]);
+    expect(accepted.errors).toBe(0);
+    expect(accepted.rerequests).toBe(4);
+    expect(JSON.parse(accepted.output).reviewId).toBe(104);
+    expect(accepted.elapsed).toBeLessThan(9 * 60_000);
+  });
+
+  test("source-only claims remain bounded and never authorize replacement", async () => {
+    const sourceOnly = await simulate(Array.from({ length: 7 }, (_, i) => [
+      row(101 + i, { release_match: false }),
+    ]));
+    expect(sourceOnly.output).toBe("");
+    expect(sourceOnly.errors).toBeGreaterThan(0);
+    expect(sourceOnly.rerequests).toBe(6);
+  });
+
   test("generated duplicate and reordered observations cannot borrow another attempt or head", async () => {
     for (let seed = 0; seed < 12; seed++) {
       const source = row(101, { cli_match: false });
