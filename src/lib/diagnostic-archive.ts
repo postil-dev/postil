@@ -221,7 +221,7 @@ export async function backfillDiagnosticPage(
   if (generation == null || org.rowCount !== 1)
     throw new Error("diagnostic consent or organization identity changed");
   type SourceRow = { id: string; review_id: string | null; public_id: string | null;
-    github_repo_id: string; occurred_at: Date; content: unknown };
+    github_repo_id: string; occurred_at: Date; content: Buffer };
   const queries = {
     reviews: `SELECT v.id,v.id AS review_id,v.public_id,r.github_repo_id,
        coalesce(v.finished_at,v.started_at,v.queued_at) AS occurred_at,
@@ -251,19 +251,31 @@ export async function backfillDiagnosticPage(
            j.payload->'_postilCoalescedReviewPayload' ? 'reviewFeedback')
        ORDER BY j.id LIMIT $3`,
   };
-  const rows = await pool.query<SourceRow>({ text: queries[source],
-    values: [organizationId, afterId, limit], query_timeout: 3000 } as QueryConfig);
+  // PostgreSQL must bound the value before pg receives it. Fetching one row at a
+  // time also prevents a page of otherwise valid artifacts accumulating in RAM.
+  const query = `SELECT id,review_id,public_id,github_repo_id,occurred_at,
+      substring(convert_to(content::text,'UTF8') from 1 for $4) AS content
+    FROM (${queries[source]}) source_row`;
   let captured = 0;
-  for (const row of rows.rows) {
+  let scanned = 0;
+  let nextCursor = afterId;
+  for (; scanned < limit;) {
+    const result = await pool.query<SourceRow>({ text: query,
+      values: [organizationId, nextCursor, 1, MAX_CONTENT_BYTES + 1], query_timeout: 3000 } as QueryConfig);
+    if (result.rows.length === 0) break;
+    const row = result.rows[0]!;
+    if (row.content.length > MAX_CONTENT_BYTES)
+      throw new Error(`diagnostic backfill source ${source}:${row.id} exceeds artifact limit`);
     const kind: DiagnosticKind = source === "reviews" ? "review_outcome"
       : source === "logs" ? "review_log" : "thread_reply";
     if (await captureDiagnostic({ organizationId, githubRepositoryId: Number(row.github_repo_id),
       reviewId: row.review_id == null ? undefined : Number(row.review_id),
       reviewPublicId: row.public_id ?? undefined, generation, eventAt: row.occurred_at },
-    kind, `backfill:${source}:${row.id}`, row.content, pool)) captured++;
+    kind, `backfill:${source}:${row.id}`, JSON.parse(row.content.toString("utf8")) as unknown, pool)) captured++;
+    nextCursor = Number(row.id);
+    scanned++;
   }
-  return { nextCursor: rows.rows.length ? Number(rows.rows.at(-1)!.id) : afterId,
-    scanned: rows.rows.length, captured };
+  return { nextCursor, scanned, captured };
 }
 
 /** The caller schedules this periodically. Expired rows are invisible to reads even before sweep. */

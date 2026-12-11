@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { Pool } from "pg";
+import type { Pool, QueryConfig } from "pg";
 import { createEphemeralDatabase, type EphemeralDatabase } from "./ephemeral-database";
 import { closeDb, getPool } from "@/lib/db";
 import { enqueueReviewJobOnce } from "@/lib/queue";
@@ -52,7 +52,7 @@ beforeAll(async () => {
   reviewId = Number(review.rows[0]!.id);
   reviewPublicId = review.rows[0]!.public_id;
   process.env.POSTIL_SEALING_KEY ??= "00".repeat(32);
-});
+}, 60_000);
 afterAll(async () => { await closeDb(); if (database) await database.drop(); });
 
   test("consent, tenant fence, all classes, redaction, and 90-day expiry", async () => {
@@ -172,6 +172,43 @@ afterAll(async () => { await closeDb(); if (database) await database.drop(); });
       expect(batch.captured).toBe(source === "feedback_jobs" ? 2 : 1);
       expect((await backfillDiagnosticPage(firstOrg, githubOrg, source, 0, 32, pool)).captured).toBe(0);
     }
+    // A page of valid large log lines must never arrive as one pg result.
+    const largeLine = "e".repeat(128 * 1024);
+    const logs = await pool.query<{ id: string }>(`INSERT INTO review_logs (review_id,seq,line,at)
+      SELECT $1,100+n,$2,now()-interval '1 day' FROM generate_series(1,33) n
+      RETURNING id`, [reviewId, largeLine]);
+    const returnedBytes: number[] = [];
+    const boundedPool = { query: async (config: string | QueryConfig, values?: unknown[]) => {
+      const result = typeof config === "string"
+        ? await pool.query<{ content: Buffer }>(config, values)
+        : await pool.query<{ content: Buffer }>(config);
+      if (typeof config !== "string" && config.text.includes("substring(convert_to"))
+        returnedBytes.push(result.rows.reduce((total, row) => total + row.content.length, 0));
+      return result;
+    } } as Pick<Pool, "query">;
+    const firstPage = await backfillDiagnosticPage(firstOrg, githubOrg, "logs", Number(logs.rows[0]!.id) - 1, 32, boundedPool);
+    expect(firstPage.scanned).toBe(32);
+    expect(firstPage.captured).toBe(32);
+    const finalPage = await backfillDiagnosticPage(firstOrg, githubOrg, "logs", firstPage.nextCursor, 32, boundedPool);
+    expect(finalPage.scanned).toBe(1);
+    expect(finalPage.captured).toBe(1);
+    expect(returnedBytes.length).toBe(34); // includes the empty final fetch
+    expect(Math.max(...returnedBytes)).toBeLessThan(129 * 1024);
+    expect((await backfillDiagnosticPage(firstOrg, githubOrg, "logs", Number(logs.rows[0]!.id) - 1, 32, pool)).captured).toBe(0);
+    const oversized = await pool.query<{ id: string }>(`INSERT INTO review_logs (review_id,seq,line,at)
+      VALUES ($1,999,$2,now()-interval '1 day') RETURNING id`, [reviewId, "x".repeat(16 * 1024 * 1024)]);
+    await expect(backfillDiagnosticPage(firstOrg, githubOrg, "logs", finalPage.nextCursor, 32, pool))
+      .rejects.toThrow(`diagnostic backfill source logs:${oversized.rows[0]!.id} exceeds artifact limit`);
+    expect((await pool.query(`SELECT count(*)::int AS count FROM diagnostic_archive_artifacts
+      WHERE sequence=$1`, [`backfill:logs:${oversized.rows[0]!.id}`])).rows[0]!.count).toBe(0);
+    await pool.query(`CREATE TABLE diagnostic_backfill_test_receipt AS
+      SELECT $1::int AS first_page_scanned,$2::int AS second_page_scanned,
+        $3::int AS largest_returned_bytes,$4::int AS oversized_source_id,
+        (SELECT sum(octet_length(line))::int FROM review_logs
+          WHERE id >= $5 AND id < $5 + 32) AS prior_page_line_bytes,
+        count(*) FILTER (WHERE sequence LIKE 'backfill:logs:%')::int AS archived_logs
+      FROM diagnostic_archive_artifacts`,
+      [firstPage.scanned, finalPage.scanned, Math.max(...returnedBytes), oversized.rows[0]!.id, logs.rows[0]!.id]);
     const historical = await pool.query<{ days: string }>(
       `SELECT extract(epoch from (expires_at-captured_at))/86400 AS days
        FROM diagnostic_archive_artifacts WHERE sequence LIKE 'backfill:%'`);
@@ -179,12 +216,12 @@ afterAll(async () => { await closeDb(); if (database) await database.drop(); });
     const activePage = await readDiagnosticPage(firstOrg, 0, 32, pool);
     expect(JSON.stringify(activePage)).toContain("later reply");
     await pool.query(`DELETE FROM repositories WHERE github_repo_id=$1`, [githubRepo]);
-    expect((await readDiagnosticPage(firstOrg, 0, 32, pool)).length).toBe(4);
+    expect((await readDiagnosticPage(firstOrg, 0, 32, pool)).length).toBe(32);
     expect(await captureDiagnostic(identity(), "provider_request", "stale-worker", "x", pool)).toBe(false);
     await pool.query(`UPDATE diagnostic_archive_consents SET enabled=false WHERE organization_id=$1`, [firstOrg]);
     expect(await readDiagnosticPage(firstOrg, 0, 32, pool)).toEqual([]);
     expect(await captureDiagnostic(identity(), "provider_request", "after-revoke", "x", pool)).toBe(false);
     await pool.query(`UPDATE diagnostic_archive_artifacts SET expires_at=now()-interval '1 day' WHERE organization_id=$1`, [firstOrg]);
-    expect(await expireDiagnostics(pool)).toBe(12);
-  });
+    expect(await expireDiagnostics(pool)).toBe(45);
+  }, 60_000);
 });
