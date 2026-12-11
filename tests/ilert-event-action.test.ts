@@ -63,7 +63,7 @@ describe("iLert event action transport", () => {
     };
     const events = Object.values(workflow.jobs).flatMap((job) => job.steps)
       .filter((step) => step.uses === "./.github/actions/ilert-event");
-    expect(events).toHaveLength(3);
+    expect(events).toHaveLength(4);
     for (const event of events) {
       expect(event.env?.ILERT_INTEGRATION_KEY).toBe("${{ secrets.ILERT_INTEGRATION_KEY }}");
     }

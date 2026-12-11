@@ -8,6 +8,7 @@ import {
   COMPATIBLE_MANAGED_RELEASE_PROTOCOL,
   applyReviewedDiagnosticArchiveMigration,
   applyReviewedFeedbackControlMigration,
+  applyReviewedIlertCanaryAlertKeyMigration,
   applyReviewedMonitoringDeliveryMigration,
   type ManagedReleaseMigrationIdentity,
   prepareCompatibleManagedRelease,
@@ -77,6 +78,16 @@ export async function runReleaseMigrations(
   await runReleaseDatabaseCommand(
     ["bun", "run", "hosted:verify-provider"],
     "hosted provider preflight",
+    databaseEnvironment,
+    spawnCommand,
+    signal,
+  );
+  // The reviewed migrations above are additive. Their lookup index is
+  // built concurrently here, before preparation, so a failed or blocked build
+  // stops the release while the running fleet is unchanged.
+  await runReleaseDatabaseCommand(
+    ["bun", "run", "operational:indexes", "--managed-release"],
+    "release managed operational indexes",
     databaseEnvironment,
     spawnCommand,
     signal,
@@ -172,57 +183,52 @@ export async function prepareReviewedAdditiveMigration(
     const releaseSha = databaseEnvironment.POSTIL_RELEASE_SHA ?? "";
     const protocol = requireCompatibleReleaseProtocol(databaseEnvironment);
     const migrations = checkedInReleaseMigrations();
-    const monitoring = migrations.at(-3);
-    const feedback = migrations.at(-2);
-    const archive = migrations.at(-1);
-    if (!monitoring || !feedback || !archive) throw new Error("reviewed release migration identities are missing");
+    // The reviewed migrations occupy the journal tail in application order.
+    const reviewed = [
+      { apply: applyReviewedMonitoringDeliveryMigration, file: "0062_monitor_delivery_receipt.sql" },
+      { apply: applyReviewedFeedbackControlMigration, file: "0063_review_feedback_control.sql" },
+      { apply: applyReviewedDiagnosticArchiveMigration, file: "0064_scoped_diagnostic_archive.sql" },
+      { apply: applyReviewedIlertCanaryAlertKeyMigration, file: "0065_ilert_canary_alert_key.sql" },
+    ].map((step, index, steps) => {
+      const through = migrations.slice(0, migrations.length - (steps.length - 1 - index));
+      return { ...step, through, identity: through.at(-1) };
+    });
+    if (migrations.length < reviewed.length || reviewed.some((step) => !step.identity)) {
+      throw new Error("reviewed release migration identities are missing");
+    }
     const journal = await pool.query<{ created_at: string }>(
       "SELECT created_at::text FROM drizzle.__drizzle_migrations WHERE created_at = ANY($1::bigint[])",
-      [[monitoring.folderMillis, feedback.folderMillis, archive.folderMillis]],
+      [reviewed.map((step) => step.identity!.folderMillis)],
     );
-    const applied = new Set(journal.rows.map((row) => row.created_at));
-    if (applied.has(String(archive.folderMillis)) && !applied.has(String(feedback.folderMillis))) {
-      throw new Error("reviewed diagnostic archive migration is missing its feedback predecessor");
-    }
-    if (applied.has(String(feedback.folderMillis)) && !applied.has(String(monitoring.folderMillis))) {
+    const journaled = new Set(journal.rows.map((row) => row.created_at));
+    const applied = reviewed.map((step) => journaled.has(String(step.identity!.folderMillis)));
+    const latestApplied = applied.lastIndexOf(true);
+    if (applied[1] && !applied[0]) {
       throw new Error("reviewed feedback control migration is missing its monitoring predecessor");
     }
-    let monitoringPending = false;
-    if (!applied.has(String(feedback.folderMillis))) {
-      monitoringPending = await applyReviewedMonitoringDeliveryMigration(
+    if (applied[2] && !applied[1]) {
+      throw new Error("reviewed diagnostic archive migration is missing its feedback control predecessor");
+    }
+    if (applied[3] && !applied[2]) {
+      throw new Error("reviewed alert key migration is missing its diagnostic archive predecessor");
+    }
+    // Journaled steps are complete. Only later steps apply in order, so a
+    // retry never presents an already recorded migration to its predecessor.
+    let pending = false;
+    for (const step of reviewed.slice(latestApplied + 1)) {
+      const stepPending = await step.apply(
         pool,
         sourceReleaseSha,
         releaseSha,
         protocol,
-        migrations.slice(0, -2),
-        await readFile(new URL("../drizzle/0062_monitor_delivery_receipt.sql", import.meta.url), "utf8"),
+        step.through,
+        await readFile(new URL(`../drizzle/${step.file}`, import.meta.url), "utf8"),
         { dryRun },
       );
-      if (dryRun && monitoringPending) return true;
+      if (dryRun && stepPending) return true;
+      pending ||= stepPending;
     }
-    let feedbackPending = false;
-    if (!applied.has(String(archive.folderMillis))) {
-      feedbackPending = await applyReviewedFeedbackControlMigration(
-        pool,
-        sourceReleaseSha,
-        releaseSha,
-        protocol,
-        migrations.slice(0, -1),
-        await readFile(new URL("../drizzle/0063_review_feedback_control.sql", import.meta.url), "utf8"),
-        { dryRun },
-      );
-      if (dryRun && feedbackPending) return true;
-    }
-    const archivePending = await applyReviewedDiagnosticArchiveMigration(
-      pool,
-      sourceReleaseSha,
-      releaseSha,
-      protocol,
-      migrations,
-      await readFile(new URL("../drizzle/0064_scoped_diagnostic_archive.sql", import.meta.url), "utf8"),
-      { dryRun },
-    );
-    return monitoringPending || feedbackPending || archivePending;
+    return pending;
   } finally {
     if (!existingPool) await pool.end();
   }
