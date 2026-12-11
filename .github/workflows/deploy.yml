@@ -498,8 +498,8 @@ jobs:
             all(.[];
               (.name | type == "string" and length > 0) and
               (.digest | type == "string" and length > 0) and
-              ((.name == "POSTIL_REVIEW_FEEDBACK_ENABLED" and (.status == "Staged" or .status == "Deployed")) or
-                (.name != "POSTIL_REVIEW_FEEDBACK_ENABLED" and .status == "Deployed"))) and
+              ((.name == "POSTIL_REVIEW_FEEDBACK_ENABLED" and (.status == "Staged" or .status == "Partial" or .status == "Deployed")) or
+                (.name != "POSTIL_REVIEW_FEEDBACK_ENABLED" and (.status == "Partial" or .status == "Deployed")))) and
             ($names | unique | length) == ($names | length) and
             ($names | index("DATABASE_URL") != null) and
             ($names | index("POSTIL_REVIEW_FEEDBACK_ENABLED") != null) and
@@ -742,6 +742,8 @@ jobs:
             all($observed[]; . as $secret |
               any($source[0][]; .name == $secret.name and
                 (.status == $secret.status or
+                  ((.status == "Partial" or .status == "Deployed") and
+                    ($secret.status == "Partial" or $secret.status == "Deployed")) or
                   (.name == "POSTIL_REVIEW_FEEDBACK_ENABLED" and .status == "Staged" and
                     ($secret.status == "Partial" or $secret.status == "Deployed")))))
           ' <<<"${fly_secrets}" >/dev/null; then
@@ -855,6 +857,8 @@ jobs:
             all(.[]; . as $secret | any($source[0][];
               .name == $secret.name and
               (if .name == "POSTIL_REVIEW_FEEDBACK_ENABLED" and .status == "Staged"
+                then ($secret.status == "Partial" or $secret.status == "Deployed")
+                elif (.status == "Partial" or .status == "Deployed")
                 then ($secret.status == "Partial" or $secret.status == "Deployed")
                 else .status == $secret.status end)))
           ' <<<"${fly_secrets}" >/dev/null; then
