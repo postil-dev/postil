@@ -10,6 +10,7 @@
 import type { Pool } from "pg";
 
 import { configuredPublicOrigin } from "@/lib/oauth";
+import { readyServiceRegion } from "@/lib/regional-ingress";
 import { hostedInferenceReleaseActivated } from "@/lib/release-job-rollout";
 
 interface EnvVarSpec {
@@ -45,6 +46,20 @@ const ENV_SPECS: EnvVarSpec[] = [
     purpose:
       "Maximum Postgres connections per process; keep low for free-tier hosted Postgres",
     example: "2",
+    scope: ["web", "worker", "monitor"],
+    optional: true,
+  },
+  {
+    name: "POSTIL_REGION",
+    purpose: "Regional deployment identifier (eu or us), enabled after infrastructure qualification",
+    example: "eu",
+    scope: ["web", "worker", "monitor"],
+    optional: true,
+  },
+  {
+    name: "POSTIL_DATABASE_REGION",
+    purpose: "Provider-verified database location for a regional deployment",
+    example: "eu-central-1",
     scope: ["web", "worker", "monitor"],
     optional: true,
   },
@@ -606,6 +621,11 @@ const ENV_SPECS: EnvVarSpec[] = [
 ];
 
 export function validateEnv(processKind: ProcessKind): void {
+  if (process.env.POSTIL_REGION !== undefined && readyServiceRegion() === null) {
+    throw new Error(
+      `Postil ${processKind} cannot start: regional compute, provider-verified database location and canonical origin must match POSTIL_REGION.`,
+    );
+  }
   const missing: EnvVarSpec[] = [];
   for (const spec of ENV_SPECS) {
     if (!spec.scope.includes(processKind) || spec.optional) continue;
