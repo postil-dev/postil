@@ -162,7 +162,11 @@ describeDb("iLert canary alert key migration", () => {
     await client?.end();
     await pool?.end();
     if (adminClient) {
-      await adminClient.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+      if (process.env.POSTIL_KEEP_TEST_DATABASE === "1") {
+        console.error(`Preserved test database ${databaseName}`);
+      } else {
+        await adminClient.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+      }
       await adminClient.end();
     }
   });
