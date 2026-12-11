@@ -354,17 +354,19 @@ try {
  c=new Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:1000,
   options:"-c default_transaction_read_only=on -c statement_timeout=750ms -c lock_timeout=100ms"});
  await c.connect();
- for(let n=0;n<10;n++){
+ // Observe a full managed-worker heartbeat interval (30 seconds), since the
+ // other worker can overwrite the singleton row before this probe starts.
+ for(let n=0;n<40;n++){
   const r=(await c.query({text:"SELECT instance_id,extract(epoch FROM observed_at)*1000 AS observed_ms,extract(epoch FROM clock_timestamp()-observed_at) AS age FROM service_heartbeats WHERE component='worker'",query_timeout:1000})).rows[0];
   if(r&&r.instance_id.startsWith(prefix)&&Number(r.observed_ms)>=startedAt&&Number(r.age)>=0&&Number(r.age)<=45&&started()===ticks){ready=true;break}
-  if(n<9)await Bun.sleep(1000);
+  if(n<39)await Bun.sleep(1000);
  }
 }catch{}finally{await c?.end().catch(()=>{})}
 console.log(JSON.stringify({ready,release}));`;
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   try {
     const result = json(await adapter.command(["flyctl", "machine", "exec", machine.id,
-      `bun -e ${quote(program)}`, "--app", "postil-web", "--timeout", "25"], 30_000));
+      `bun -e ${quote(program)}`, "--app", "postil-web", "--timeout", "60"], 65_000));
     return result.ready === true && result.release === expectedRelease;
   } catch { return false; }
 }
