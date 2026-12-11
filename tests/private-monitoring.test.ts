@@ -1685,7 +1685,7 @@ describeDb("private monitoring durability", () => {
     }
   });
 
-  test("keeps check cleanup failures immediate below the failed-jobs paging threshold", async () => {
+  test("pages immediately for a failed cleanup job in both queue checks", async () => {
     const job = await pool.query<{ id: number }>(
       `INSERT INTO jobs (kind, payload, status, run_after)
        VALUES ('check-run-cleanup', '{}'::jsonb, 'failed', now())
@@ -1697,7 +1697,7 @@ describeDb("private monitoring durability", () => {
         healthy: false,
       });
       expect(checks.find((check) => check.key === "failed-jobs")).toMatchObject({
-        healthy: true,
+        healthy: false,
       });
     } finally {
       await pool.query("DELETE FROM jobs WHERE id = $1", [job.rows[0]!.id]);
