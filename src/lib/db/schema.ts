@@ -135,6 +135,8 @@ export const organizations = pgTable(
     name: text("name").notNull(),
     githubOrgId: bigint("github_org_id", { mode: "number" }),
     plan: text("plan").notNull().default("beta"),
+    dataResidency: text("data_residency").notNull().default("eu"),
+    dataResidencyConfirmedAt: timestamp("data_residency_confirmed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -144,7 +146,10 @@ export const organizations = pgTable(
   // collide. Without this, concurrent `installation` webhooks for the same
   // GitHub org can both pass findOrCreateOrg's check before either insert
   // lands, creating duplicate organization rows for one GitHub org.
-  (t) => [uniqueIndex("organizations_github_org_id_idx").on(t.githubOrgId)],
+  (t) => [
+    uniqueIndex("organizations_github_org_id_idx").on(t.githubOrgId),
+    check("organizations_data_residency_check", sql`${t.dataResidency} IN ('eu', 'us')`),
+  ],
 );
 
 export const orgMembers = pgTable(

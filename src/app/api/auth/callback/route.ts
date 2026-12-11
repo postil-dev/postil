@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { and, eq } from "drizzle-orm";
 
 import { getDb, schema } from "@/lib/db";
 import { requireEnv } from "@/lib/env";
@@ -10,6 +11,7 @@ import {
 import { fetchAllActiveOrgMemberships } from "@/lib/github/user-memberships";
 import {
   GITHUB_SETUP_INSTALLATION_COOKIE,
+  GITHUB_SETUP_ACTION_COOKIE,
   oauthCallbackUrl,
   OAUTH_RETURN_TO_COOKIE,
   OAUTH_STATE_COOKIE,
@@ -172,10 +174,23 @@ export async function GET(request: Request): Promise<NextResponse> {
         userId,
         getCookie(request, GITHUB_SETUP_INSTALLATION_COOKIE),
       );
+  const onboardingOrg = setupOrgSlug && getCookie(request, GITHUB_SETUP_ACTION_COOKIE) === "install"
+    ? (await db.select({ confirmedAt: schema.organizations.dataResidencyConfirmedAt })
+        .from(schema.organizations)
+        .innerJoin(schema.orgMembers, and(
+          eq(schema.orgMembers.orgId, schema.organizations.id),
+          eq(schema.orgMembers.userId, userId),
+          eq(schema.orgMembers.role, "admin"),
+        ))
+        .where(eq(schema.organizations.slug, setupOrgSlug)).limit(1))[0]
+    : undefined;
+  const setupDestination = setupOrgSlug
+    ? `/orgs/${encodeURIComponent(setupOrgSlug)}${onboardingOrg && !onboardingOrg.confirmedAt ? "/onboarding" : ""}`
+    : "/reports";
   const sessionToken = await createSession(userId, accessToken, new Date());
   const response = NextResponse.redirect(
     new URL(
-      returnTo ?? (setupOrgSlug ? `/orgs/${encodeURIComponent(setupOrgSlug)}` : "/reports"),
+      returnTo ?? setupDestination,
       origin,
     ),
   );
@@ -189,5 +204,6 @@ export async function GET(request: Request): Promise<NextResponse> {
   response.cookies.delete(OAUTH_STATE_COOKIE);
   response.cookies.delete(OAUTH_RETURN_TO_COOKIE);
   response.cookies.delete(GITHUB_SETUP_INSTALLATION_COOKIE);
+  response.cookies.delete(GITHUB_SETUP_ACTION_COOKIE);
   return response;
 }

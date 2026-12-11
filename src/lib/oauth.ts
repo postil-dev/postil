@@ -1,6 +1,7 @@
 export const OAUTH_STATE_COOKIE = "postil_oauth_state";
 export const OAUTH_RETURN_TO_COOKIE = "postil_oauth_return_to";
 export const GITHUB_SETUP_INSTALLATION_COOKIE = "postil_setup_installation";
+export const GITHUB_SETUP_ACTION_COOKIE = "postil_setup_action";
 export const OAUTH_CALLBACK_PATH = "/api/auth/callback";
 
 /**
