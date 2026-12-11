@@ -128,7 +128,9 @@ function validateSecrets(observed: Secret[], source: Secret[]): void {
   for (let index = 0; index < source.length; index++) {
     const old = source[index]!, current = observed[index]!;
     if (old.name !== current.name || old.digest !== current.digest ||
-        !(old.status === current.status || (old.name === "POSTIL_REVIEW_FEEDBACK_ENABLED" &&
+        !(old.status === current.status ||
+          (["Partial", "Deployed"].includes(old.status) && ["Partial", "Deployed"].includes(current.status)) ||
+          (old.name === "POSTIL_REVIEW_FEEDBACK_ENABLED" &&
           ((old.status === "Staged" && ["Partial", "Deployed"].includes(current.status)) ||
            (current.status === "Staged" && ["Partial", "Deployed"].includes(old.status))))))
       fail("secret metadata changed");

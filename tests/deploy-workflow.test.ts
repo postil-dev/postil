@@ -394,6 +394,18 @@ describe("managed deployment contract", () => {
       machine.image_ref.digest === digest)).toBe(true);
   });
 
+  test("release accepts unchanged digests when fleet deployment labels become partial", () => {
+    const partial = deployedSecrets.map(entry => ({ ...entry, status: "Partial" }));
+    expect(runStep("secret-contract", fleet(), fleet(), partial).code).toBe(0);
+    const peers = runStep("deploy-peers", mixedFleet(), fleet(), partial, undefined,
+      mixedFleet(), undefined, { ACCEPTED: "true" });
+    expect(peers.code, peers.error).toBe(0);
+    const final = runStep("verify", fleet(), fleet(), partial);
+    expect(final.code, final.error).toBe(0);
+    const recovery = runStep("rollback", mixedFleet(), fleet(), partial);
+    expect(recovery.code, recovery.error).toBe(0);
+  });
+
   test("peer deployment accepts the unchanged partial feedback-secret deployment after phase one", () => {
     const partialSecrets = [...secretMetadata, { ...stagedFeedback, status: "Partial" }];
     const peers = runStep("deploy-peers", mixedFleet(), fleet(), partialSecrets, undefined,
@@ -402,7 +414,7 @@ describe("managed deployment contract", () => {
     expect(peers.deployArgs).toContain("--only-machines a1,a4,a3");
     for (const invalid of [
       [...secretMetadata, { ...stagedFeedback, digest: "changed", status: "Partial" }],
-      [{ ...secretMetadata[0]!, status: "Partial" }, { ...stagedFeedback, status: "Partial" }],
+      [{ ...secretMetadata[0]!, status: "Unknown" }, { ...stagedFeedback, status: "Partial" }],
     ]) {
       const rejected = runStep("deploy-peers", mixedFleet(), fleet(), invalid, undefined,
         mixedFleet(), undefined, { ACCEPTED: "true" });
@@ -1049,14 +1061,13 @@ describe("managed deployment contract", () => {
     expect(rejected.code).not.toBe(0);
   });
 
-  test("captures deployed secret metadata and rejects staged, partial, unknown, or missing proof", () => {
+  test("captures deployed or partial secret metadata and rejects staged, unknown, or missing proof", () => {
     expect(runStep("secret-contract").code).toBe(0);
     expect(runStep("secret-contract", fleet(), fleet(), [...secretMetadata, stagedFeedback]).code).toBe(0);
     for (const secrets of [
       secretMetadata,
       [{ ...secretMetadata[0]!, status: "Staged" }],
       [...secretMetadata, { name: "ANOTHER_SETTING", digest: "other-digest", status: "Staged" }],
-      [...secretMetadata, { ...stagedFeedback, status: "Partial" }],
       [{ ...secretMetadata[0]!, status: "Partial" }],
       [{ ...secretMetadata[0]!, status: "Unknown" }],
       [{ ...secretMetadata[0]!, status: "" }],
@@ -1103,7 +1114,7 @@ describe("managed deployment contract", () => {
       [...secretMetadata, { ...deployedFeedback, digest: "changed-digest" }],
       [...secretMetadata, { ...deployedFeedback, status: "Unknown" }],
       [{ ...secretMetadata[0]!, status: "Staged" }, deployedFeedback],
-      [{ ...secretMetadata[0]!, status: "Partial" }, deployedFeedback],
+      [{ ...secretMetadata[0]!, status: "Unknown" }, deployedFeedback],
       [deployedFeedback, deployedFeedback],
       [...secretMetadata, deployedFeedback, { name: "EXTRA", digest: "extra-digest", status: "Deployed" }],
     ]) {
@@ -1145,7 +1156,7 @@ describe("managed deployment contract", () => {
       { label: "feedback digest", entries: accepted.map((entry, index) => index === feedbackIndex ? { ...entry, digest: "changed" } : entry) },
       { label: "feedback unknown status", entries: accepted.map((entry, index) => index === feedbackIndex ? { ...entry, status: "Unknown" } : entry) },
       { label: "unrelated digest", entries: accepted.map((entry, index) => index === otherIndex ? { ...entry, digest: "changed" } : entry) },
-      { label: "unrelated status", entries: accepted.map((entry, index) => index === otherIndex ? { ...entry, status: "Partial" } : entry) },
+      { label: "unrelated staged status", entries: accepted.map((entry, index) => index === otherIndex ? { ...entry, status: "Staged" } : entry) },
       { label: "unrelated name", entries: accepted.map((entry, index) => index === otherIndex ? { ...entry, name: "RENAMED" } : entry) },
       { label: "duplicate", entries: [...accepted, accepted[otherIndex]!] },
       { label: "extra", entries: [...accepted, { name: "EXTRA", digest: "extra", status: "Deployed" }] },
@@ -1186,7 +1197,7 @@ describe("managed deployment contract", () => {
     }
   });
 
-  test("rollback tolerates only the staged feedback status transition and preserves every digest", () => {
+  test("rollback tolerates deployment status transitions and preserves every digest", () => {
     const sourceSecrets = [...secretMetadata, stagedFeedback];
     const machines = fleet();
     machines[1]!.image_ref.digest = `sha256:${"c".repeat(64)}`;
@@ -1202,7 +1213,7 @@ describe("managed deployment contract", () => {
       [...secretMetadata, { ...deployedFeedback, digest: "changed-digest" }],
       [{ ...secretMetadata[0]!, digest: "changed-digest" }, deployedFeedback],
       [{ ...secretMetadata[0]!, status: "Staged" }, deployedFeedback],
-      [{ ...secretMetadata[0]!, status: "Partial" }, deployedFeedback],
+      [{ ...secretMetadata[0]!, status: "Unknown" }, deployedFeedback],
       [...secretMetadata, { ...stagedFeedback, status: "Unknown" }],
     ]) {
       const rejected = runStep("rollback", structuredClone(machines), fleet(), changed, undefined,
@@ -1219,8 +1230,8 @@ describe("managed deployment contract", () => {
     const reversed = runStep("rollback", structuredClone(machines), fleet(),
       [...secretMetadata, { ...deployedFeedback, status: "Partial" }], undefined,
       structuredClone(machines), undefined, {}, deployedSource);
-    expect(reversed.code).not.toBe(0);
-    expect(reversed.updates).toBe("");
+    expect(reversed.code, reversed.error).toBe(0);
+    expect(reversed.updates).toContain("machine update a1");
   });
 
   test("checks secret names, digests, and deployment status before deploy, successful verification, or rollback", () => {

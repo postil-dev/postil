@@ -337,6 +337,14 @@ describe("durable managed fleet recovery", () => {
         }
   });
 
+  test("recovery accepts unchanged digests when fleet deployment labels become partial", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: secrets.map(item => ({ ...item, status: "Partial" })), manifest, calls: [] };
+    changed(state, ["a0", "a1", "a2", "a3", "a4"]);
+    await expect(restore(fake(state), manifest, independent)).resolves.toBe("restored");
+    expect(state.machines.every(machine => machine.release === sourceSha)).toBe(true);
+  });
+
   test("invalid provenance and drift cause no updates", async () => {
     for (const change of ["secret", "volume", "config", "run", "head"] as const) {
       const { machines, manifest } = fixture();
