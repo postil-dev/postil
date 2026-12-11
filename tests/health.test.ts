@@ -260,7 +260,7 @@ describe("production monitor workflow", () => {
     const runnerHeadroomMinutes = 8;
     expect(alertStream?.name).toBe("Verify iLert webhook delivery");
     expect(alertStream?.if).toBe(
-      "${{ always() && needs.deployment-trust.outputs.trusted == 'true' && inputs.reconcile_alert_stream == true && needs.smoke.result == 'success' && needs.release-recovery.result == 'success' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}",
+      "${{ always() && needs.deployment-trust.outputs.trusted == 'true' && inputs.reconcile_alert_stream == true && vars.POSTIL_ILERT_CANARY_SWEEP_ENABLED == 'true' && needs.smoke.result == 'success' && needs.release-recovery.result == 'success' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}",
     );
     expect(alertStream?.outputs).toMatchObject({
       "alert-submitted": "${{ steps.canary.outputs.alert_submitted }}",
@@ -636,6 +636,15 @@ fi
       "smoke",
     ]);
     for (const [name, job] of protectedJobs) {
+      expect(job.if).toContain("needs.deployment-trust.outputs.trusted == 'true'");
+      if (name === "release-recovery") {
+        expect(job.if).toContain("github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)");
+        continue;
+      }
+      if (name === "resolve-release-recovery") {
+        expect(job.if).toBe("${{ always() && needs.deployment-trust.outputs.trusted == 'true' && needs.release-recovery.result == 'success' && needs.release-recovery.outputs.fleet-clear == 'true' }}");
+        continue;
+      }
       expect(job.if).toContain("github.ref == 'refs/heads/main'");
       if (name !== "resolve-test-alert") {
         expect(job.if).toContain("github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'");
