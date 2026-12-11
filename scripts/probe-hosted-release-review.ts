@@ -141,7 +141,9 @@ export async function awaitOwnedHostedReview(
   let phase: ObservationInput["phase"] = "request";
   let requests = 0;
   while (clock.now() < end - 50_000) {
-    if (phase === "request" && ++requests > 3) break;
+    // During a mixed rollout, source peers may claim several ordinary reruns.
+    // Leave room to reach the target without extending the acceptance deadline.
+    if (phase === "request" && ++requests > 6) break;
     const receipt = await invoke({ ...input, phase, ...(watermark === undefined ? {} : { watermark }) }) as Record<string, unknown>;
     if (clock.now() >= end) throw new Error("owned hosted acceptance deadline exceeded");
     if (!receipt || receipt.target !== input.target || receipt.version !== input.version || receipt.hash !== input.hash ||
