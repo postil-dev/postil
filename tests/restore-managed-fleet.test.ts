@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
-import { authenticate, captureManifest, restore, workerReady, validateCallerEvent, validateManifest, type Adapter, type Manifest } from "../scripts/restore-managed-fleet";
+import { authenticate, captureManifest, restore, workerReady, validateCallerEvent, validateManifest, recoveryFailureDiagnostic, recoveryCommandFailure, type Adapter, type Manifest } from "../scripts/restore-managed-fleet";
 
 const sourceSha = "a".repeat(40), targetSha = "b".repeat(40), head = "c".repeat(40);
 process.env.METRICS_API_KEY = "fixture-only";
@@ -137,6 +137,33 @@ function releaseMachine(imageRef = targetImage) {
 }
 
 describe("durable managed fleet recovery", () => {
+  test.each([
+    ["HTTP 403: fixture", "authentication"], ["HTTP 404: fixture", "not-found"],
+    ["HTTP 429: fixture", "rate-limit"], ["HTTP 502: fixture", "service-or-network"],
+    ["context deadline exceeded", "timeout"], ["unrecognized failure", "unknown"],
+  ])("command failure categorizes %s without provider output", (text, category) => {
+    const sensitive = randomBytes(32).toString("hex");
+    expect(recoveryCommandFailure(["gh", "api", sensitive], text + sensitive))
+      .toBe(`GitHub metadata read failed (${category})`);
+    expect(recoveryCommandFailure(["gh", "run", "download", sensitive], text + sensitive))
+      .toBe(`GitHub artifact download failed (${category})`);
+  });
+  test("unexpected errors and command timeouts disclose no external details", () => {
+    const sensitive = randomBytes(32).toString("hex");
+    expect(recoveryFailureDiagnostic(new Error(`Managed fleet recovery: ${sensitive}`)))
+      .toBe("Managed fleet recovery failed closed; retain the manifest and alert.");
+    expect(recoveryCommandFailure(["flyctl", sensitive], sensitive, true)).toBe("Fly command failed (timeout)");
+  });
+  test("the CLI reports the source-controlled reason for a failed manifest read", () => {
+    const directory = mkdtempSync(join(tmpdir(), "postil-recovery-diagnostic-"));
+    writeFileSync(join(directory, "manifest.json"), "null\n");
+    const result = Bun.spawnSync(["bun", new URL("../scripts/restore-managed-fleet.ts", import.meta.url).pathname, "validate"], {
+      env: { ...process.env, RUNNER_TEMP: directory }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toContain("Managed fleet recovery: manifest has unexpected fields");
+  });
+
   test.each(["ready", "next-heartbeat", "wrong-process", "previous-boot", "stale", "restarted", "wrong-release"] as const)(
     "the runtime readiness program rejects %s heartbeat evidence except the current live process", async scenario => {
       let emitted: any;

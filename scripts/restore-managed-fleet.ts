@@ -28,7 +28,23 @@ export type Caller = { mode: "same-job" | "independent"; runId: number; attempt:
 export type Command = (argv: string[], timeoutMs: number, input?: string) => Promise<string>;
 export type Adapter = { command: Command; pause: (ms: number) => Promise<void>; temporaryDirectory: string };
 
-function fail(message: string): never { throw new Error(`Managed fleet recovery: ${message}`); }
+class RecoveryFailure extends Error {}
+function fail(message: string): never { throw new RecoveryFailure(`Managed fleet recovery: ${message}`); }
+export function recoveryFailureDiagnostic(error: unknown): string {
+  return error instanceof RecoveryFailure ? error.message :
+    "Managed fleet recovery failed closed; retain the manifest and alert.";
+}
+export function recoveryCommandFailure(argv: string[], stderr: string, timedOut = false): string {
+  const operation = argv[0] === "gh" && argv[1] === "api" ? "GitHub metadata read" :
+    argv[0] === "gh" && argv[1] === "run" && argv[2] === "download" ? "GitHub artifact download" :
+    argv[0] === "flyctl" ? "Fly command" : "named command";
+  const category = timedOut || /timed out|timeout|deadline exceeded/i.test(stderr) ? "timeout" :
+    /HTTP (401|403)|unauthorized|forbidden|resource not accessible/i.test(stderr) ? "authentication" :
+    /HTTP 404|not found|no artifacts/i.test(stderr) ? "not-found" :
+    /HTTP 429|rate limit/i.test(stderr) ? "rate-limit" :
+    /HTTP 5\d\d|connection reset|connection refused|network unreachable/i.test(stderr) ? "service-or-network" : "unknown";
+  return `${operation} failed (${category})`;
+}
 function exactKeys(value: unknown, keys: string[]): boolean {
   return value !== null && typeof value === "object" && !Array.isArray(value) &&
     JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
@@ -461,10 +477,12 @@ export function validateSameJobDeadline(epoch: string, now: number, target: stri
 async function command(argv: string[], timeoutMs: number, input?: string): Promise<string> {
   const child = Bun.spawn(argv, { stdin: input === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" });
   if (input !== undefined) { child.stdin!.write(input); child.stdin!.end(); }
-  const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
   try {
-    const [out, , code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    if (code !== 0 || out.length > 2_000_000) fail("bounded named command failed");
+    const [out, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    if (code !== 0) fail(recoveryCommandFailure(argv, stderr, timedOut));
+    if (out.length > 2_000_000) fail("bounded named command output exceeded limit");
     return out;
   } finally { clearTimeout(timer); if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; } }
 }
@@ -534,4 +552,4 @@ async function main() {
     if (output) writeFileSync(output, `fleet-clear=true\nruntime-target=${manifest.runtimeTarget}\n`, { flag: "a" });
   }
 }
-if (import.meta.main) main().catch(() => { console.error("Managed fleet recovery failed closed; retain the manifest and alert."); process.exitCode = 1; });
+if (import.meta.main) main().catch(error => { console.error(recoveryFailureDiagnostic(error)); process.exitCode = 1; });
