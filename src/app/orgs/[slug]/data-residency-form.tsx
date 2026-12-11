@@ -5,11 +5,11 @@ import { useRouter } from "next/navigation";
 
 import { saveDataResidency } from "./actions";
 import type { DataResidency } from "@/lib/data-residency";
-import { DATA_RESIDENCY_PLACEMENT } from "@/lib/data-residency";
 
-export function DataResidencyForm({ slug, selected, continueTo }: {
+export function DataResidencyForm({ slug, selected, placement, continueTo }: {
   slug: string;
   selected: DataResidency;
+  placement: string;
   continueTo?: string;
 }) {
   const [state, action, pending] = useActionState(saveDataResidency, null);
@@ -33,7 +33,7 @@ export function DataResidencyForm({ slug, selected, continueTo }: {
         ))}
       </fieldset>
       <p className="text-sm text-charcoal/70">
-        Primary database placement: {DATA_RESIDENCY_PLACEMENT}, outside the EU and US. This preference does not move existing data or change where new data is stored.
+        Primary database placement: {placement}. This preference does not move existing data or change where new data is stored.
       </p>
       <p className="text-xs text-charcoal/60">Status: regional placement pending.</p>
       <button type="submit" disabled={pending} className="btn-primary disabled:opacity-50">

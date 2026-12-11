@@ -24,6 +24,27 @@ type RegionalEnvironment = {
   FLY_REGION?: string;
 };
 
+/** Return display metadata only; never serialize the connection address. */
+export function primaryDatabasePlacement(environment: RegionalEnvironment = process.env): string {
+  let addressRegion: string | undefined;
+  try {
+    addressRegion = new URL(environment.DATABASE_URL ?? "").hostname.match(
+      /(?:^|[.-])((?:eu|us)-(?:central|west|east|north|south)-[1-9])(?:[.-]|$)/,
+    )?.[1];
+  } catch {
+    return "Not verified";
+  }
+  if (addressRegion && environment.POSTIL_DATABASE_REGION && addressRegion !== environment.POSTIL_DATABASE_REGION) {
+    return "Not verified";
+  }
+  const region = environment.POSTIL_DATABASE_REGION || addressRegion;
+  if (region === "eu-west-2") return "UK (London)";
+  if (region === "eu-central-2") return "Switzerland (Zurich)";
+  if (region && DATABASE_REGIONS.eu.includes(region)) return "European Union (EU)";
+  if (region && DATABASE_REGIONS.us.includes(region)) return "United States (US)";
+  return "Not verified";
+}
+
 /**
  * Declare a database region only after checking provider metadata during
  * deployment admission. A regional hostname alone never enables a region.

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { NextRequest } from "next/server";
 
-import { guardRegionalIngress, readyServiceRegion } from "../src/lib/regional-ingress";
+import { guardRegionalIngress, primaryDatabasePlacement, readyServiceRegion } from "../src/lib/regional-ingress";
 import { middleware } from "../src/middleware";
 import { GET as regionsMetadata } from "../src/app/api/regions/route";
 import { validateEnv } from "../src/lib/env";
@@ -18,6 +18,13 @@ const american = {
 };
 
 describe("regional ingress", () => {
+  test("database placement follows server configuration without exposing the address", () => {
+    expect(primaryDatabasePlacement({})).toBe("Not verified");
+    expect(primaryDatabasePlacement(european)).toBe("European Union (EU)");
+    expect(primaryDatabasePlacement(american)).toBe("United States (US)");
+    expect(primaryDatabasePlacement({ DATABASE_URL: "postgresql://fixture@pooler.eu-west-2.example.test/postgres" })).toBe("UK (London)");
+    expect(primaryDatabasePlacement({ ...european, POSTIL_DATABASE_REGION: "us-east-1" })).toBe("Not verified");
+  });
   test("keeps the existing unregionalized service usable", () => {
     expect(readyServiceRegion({})).toBeNull();
     expect(guardRegionalIngress(new Request("https://postil.dev/api/health"), {})).toBeUndefined();

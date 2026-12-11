@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { requireOrgMembership } from "@/lib/org-access";
+import { primaryDatabasePlacement } from "@/lib/regional-ingress";
 import { DataResidencyForm } from "../data-residency-form";
 
 export const metadata: Metadata = { title: "Choose data residency", robots: { index: false } };
@@ -18,6 +19,7 @@ export default async function ResidencyOnboarding({ params }: { params: Promise<
       <h1 className="serif-display mt-2 text-3xl">Choose data residency for {org.name}</h1>
       <p className="my-5 text-sm text-charcoal/70">Select EU or US for this organization. New organizations default to EU.</p>
       <DataResidencyForm slug={org.slug} selected={org.dataResidency as "eu" | "us"}
+        placement={primaryDatabasePlacement()}
         continueTo={`/orgs/${encodeURIComponent(org.slug)}`} />
       <Link className="mt-5 inline-block text-sm text-rust underline" href={`/orgs/${encodeURIComponent(org.slug)}`}>
         Skip for now

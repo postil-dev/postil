@@ -31,6 +31,7 @@ import { GateEnforcementRecheckButton } from "../gate-enforcement-recheck-button
 import { RepoHealthBanner } from "../repo-health-banner";
 import { SettingsForm } from "../settings-form";
 import { DataResidencyForm } from "../data-residency-form";
+import { primaryDatabasePlacement } from "@/lib/regional-ingress";
 
 export const metadata: Metadata = {
   title: "Organization settings",
@@ -262,7 +263,7 @@ export default async function OrgSettingsPage({
         <div>
           <p className="eyebrow">Organization settings</p>
           <section aria-label="Data residency" className="mb-8">
-            <DataResidencyForm slug={org.slug} selected={org.dataResidency as "eu" | "us"} />
+            <DataResidencyForm slug={org.slug} selected={org.dataResidency as "eu" | "us"} placement={primaryDatabasePlacement()} />
           </section>
           <SettingsForm
             slug={org.slug}
