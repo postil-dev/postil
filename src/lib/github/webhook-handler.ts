@@ -1531,12 +1531,12 @@ async function handleFindingDecisionCommand(
     );
     return true;
   }
-  const publicationAuthority = await enabledRepoForMention(
+  const authority = await enabledRepoForMention(
     installationId,
     repo,
     false,
   );
-  if (!publicationAuthority) return true;
+  if (!authority) return true;
 
   if (!command.ok) {
     await queueWebhookComment(payload, command.error, sourceDeliveryId, triggerFollowupDrain);
@@ -1556,6 +1556,17 @@ async function handleFindingDecisionCommand(
     );
     return true;
   }
+
+  const priorDecision = (await db.select({ id: schema.findingApprovals.id })
+    .from(schema.findingApprovals)
+    .where(and(
+      eq(schema.findingApprovals.reviewId, review.id),
+      eq(schema.findingApprovals.sourceGithubCommentId, githubCommentId),
+      eq(schema.findingApprovals.sourceCommentKind, commentKind),
+      eq(schema.findingApprovals.verb, verb),
+    ))
+    .limit(1))[0];
+  if (priorDecision) return true;
 
   if (await hasInFlightReviewForPr(db, review)) {
     await queueWebhookComment(
@@ -1641,7 +1652,6 @@ async function handleFindingDecisionCommand(
     return true;
   }
   let authorGithubId = review.authorGithubId ?? null;
-  let effectiveFailing: boolean | null = null;
   try {
     if (verb === "dismiss" && authorGithubId === null) {
       authorGithubId = (
@@ -1738,24 +1748,12 @@ async function handleFindingDecisionCommand(
         },
       });
       const nextState = await getReviewApprovalState(tx, review);
-      effectiveFailing = nextState.effectiveGate.failing;
+      const effectiveFailing = nextState.effectiveGate.failing;
       const gateEnabled = review.orgId
         ? await lockOrganizationGateMode(tx, review.orgId)
         : false;
       await updateStoredEffectiveGate(tx, review.id, effectiveFailing, gateEnabled);
       await enqueueGateStateSync(tx, review);
-      await enqueueWebhookComment(tx, {
-        installationId,
-        ...publicationAuthority,
-        repoFullName: repo.full_name,
-        number: prNumber,
-        isPr: true,
-        sourceHeadSha: review.headSha,
-        sourceDeliveryId,
-        body: verb === "dismiss"
-          ? `Dismissal recorded by @${actor.login} for finding ${findingId} on commit ${review.headSha}: ${dismissal!.reasonTag}. ${authorGithubId === Number(actor.githubId) ? "The pull request author dismissed this finding. " : ""}The gate update is queued${effectiveFailing ? "; other blockers remain" : ""}. You may now resolve this thread.`
-          : `Approval recorded by @${actor.login} for finding ${findingId} on commit ${review.headSha}. The gate update is queued${effectiveFailing ? "; other blockers remain" : ""}.`,
-      });
     });
   } catch (err) {
     if (err instanceof Error && err.message === "a review is in progress") {
@@ -1799,7 +1797,6 @@ async function handleFindingDecisionCommand(
 
   if (triggerFollowupDrain) {
     triggerQueueDrain("gate-state-sync");
-    triggerQueueDrain("webhook-comment");
   }
   return true;
 }

@@ -485,6 +485,7 @@ describeDb("webhook handler behaviour", () => {
     body = "@postil approve kind-blocker -- reviewed",
     privateRepository = false,
     repoFullName = "octo/approvals",
+    commentId = 123456,
   ): Promise<Response> {
     return post(
       "issue_comment",
@@ -494,8 +495,8 @@ describeDb("webhook handler behaviour", () => {
         repository: { id: 7000, full_name: repoFullName, private: privateRepository },
         sender: { id: 501, login: "admin", type: "User" },
         comment: {
-          id: 123456,
-          html_url: `https://github.com/${repoFullName}/pull/9#issuecomment-123456`,
+          id: commentId,
+          html_url: `https://github.com/${repoFullName}/pull/9#issuecomment-${commentId}`,
           body,
           user: { id: 501, login: "admin", type: "User" },
           author_association: "MEMBER",
@@ -509,8 +510,9 @@ describeDb("webhook handler behaviour", () => {
   function dismissalComment(
     deliveryId: string,
     body = "@postil dismiss kind-blocker -- false-positive: the guard is unreachable",
+    commentId = 123456,
   ): Promise<Response> {
-    return approvalComment(deliveryId, body);
+    return approvalComment(deliveryId, body, false, "octo/approvals", commentId);
   }
 
   test("pull_request upsert re-pins a repo transferred between installations", async () => {
@@ -1918,7 +1920,7 @@ describeDb("webhook handler behaviour", () => {
       "SELECT count(*)::int AS c FROM finding_approvals WHERE revoked_at IS NULL",
     );
     expect(approvals.rows[0]!.c).toBe(1);
-    expect((await queuedWebhookCommentBodies())[0]).toContain("Approval recorded by @admin");
+    expect(await queuedWebhookCommentBodies()).toEqual([]);
   });
 
   test("installation_repositories removed completes in-flight review check-runs then deletes", async () => {
@@ -2077,10 +2079,7 @@ describeDb("webhook handler behaviour", () => {
       "SELECT count(*)::int AS c FROM jobs WHERE kind = 'gate-state-sync'",
     );
     expect(syncJobs.rows[0]!.c).toBe(1);
-    const replies = await queuedWebhookCommentBodies();
-    expect(replies[0]).toContain("Approval recorded by @admin");
-    expect(replies[0]).toContain("gate update is queued");
-    expect(replies[0]).toContain("head-sha");
+    expect(await queuedWebhookCommentBodies()).toEqual([]);
     expect(pullRequestReviewContextFetchCount).toBe(0);
   });
 
@@ -2113,9 +2112,27 @@ describeDb("webhook handler behaviour", () => {
       finding_scorer_model: "scorer/webhook",
     }]);
     expect((await pool.query<{ gate_failing: boolean }>("SELECT gate_failing FROM reviews WHERE id = $1", [reviewId])).rows[0]!.gate_failing).toBe(false);
-    expect((await queuedWebhookCommentBodies()).at(-1)).toContain(
-      "The pull request author dismissed this finding.",
-    );
+    expect(await queuedWebhookCommentBodies()).toEqual([]);
+    expect((await pool.query<{ c: number }>("SELECT count(*)::int AS c FROM jobs WHERE kind = 'gate-state-sync'")).rows[0]!.c).toBe(1);
+  });
+
+  test("multiple successful dismissals update the gate without acknowledgement jobs", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 700);
+    const repoId = await seedRepo(inst, 7000, "octo/approvals");
+    const envelope = approvalEnvelope();
+    const first = envelope.findings[0]!;
+    envelope.findings = [first, { ...first, id: "second-blocker", line: 20 }];
+    const reviewId = await seedCompletedApprovalReview(repoId, envelope);
+
+    expect((await dismissalComment("dismissal-batch-first")).status).toBe(200);
+    expect((await dismissalComment("dismissal-batch-second", "@postil dismiss second-blocker -- false-positive: the guard is unreachable", 123457)).status).toBe(200);
+
+    expect((await pool.query<{ c: number }>("SELECT count(*)::int AS c FROM finding_approvals WHERE review_id = $1", [reviewId])).rows[0]!.c).toBe(2);
+    expect((await pool.query<{ gate_failing: boolean }>("SELECT gate_failing FROM reviews WHERE id = $1", [reviewId])).rows[0]!.gate_failing).toBe(false);
+    expect((await pool.query<{ c: number }>("SELECT count(*)::int AS c FROM jobs WHERE kind = 'gate-state-sync'")).rows[0]!.c).toBe(2);
+    expect(await queuedWebhookCommentBodies()).toEqual([]);
+    expect((await pool.query<{ c: number }>("SELECT count(*)::int AS c FROM jobs WHERE kind = 'respond'")).rows[0]!.c).toBe(0);
   });
 
   test("dismissal infers a finding id only from its finding-comment reply", async () => {
@@ -2183,8 +2200,7 @@ describeDb("webhook handler behaviour", () => {
       [reviewId],
     );
     expect(approvals.rows).toEqual([{ finding_id: fullId }]);
-    const replies = await queuedWebhookCommentBodies();
-    expect(replies[0]).toContain(`Approval recorded by @admin for finding ${fullId}`);
+    expect(await queuedWebhookCommentBodies()).toEqual([]);
   });
 
   test("approval command rejects a finding id prefix matching several findings", async () => {
@@ -3727,7 +3743,22 @@ describeDb("webhook handler behaviour", () => {
       [reviewId],
     );
     expect(approvals.rows[0]!.c).toBe(1);
-    expect((await queuedWebhookCommentBodies()).at(-1)).toContain("already approved");
+    expect(await queuedWebhookCommentBodies()).toEqual([]);
+    expect((await pool.query<{ c: number }>("SELECT count(*)::int AS c FROM jobs WHERE kind = 'gate-state-sync'")).rows[0]!.c).toBe(1);
+  });
+
+  test("dismissal command replay leaves the recorded decision and gate sync unchanged", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 700);
+    const repoId = await seedRepo(inst, 7000, "octo/approvals");
+    const reviewId = await seedCompletedApprovalReview(repoId);
+
+    expect((await dismissalComment("dismissal-first-delivery")).status).toBe(200);
+    expect((await dismissalComment("dismissal-replayed-comment")).status).toBe(200);
+
+    expect((await pool.query<{ c: number }>("SELECT count(*)::int AS c FROM finding_approvals WHERE review_id = $1", [reviewId])).rows[0]!.c).toBe(1);
+    expect((await pool.query<{ c: number }>("SELECT count(*)::int AS c FROM jobs WHERE kind = 'gate-state-sync'")).rows[0]!.c).toBe(1);
+    expect(await queuedWebhookCommentBodies()).toEqual([]);
   });
 
   test("approval command recognizes a personal-account owner without an organization lookup", async () => {
@@ -3932,9 +3963,7 @@ describeDb("webhook handler behaviour", () => {
     );
     expect(syncJobs.rows[0]!.c).toBe(1);
     expect(completedCheckRuns).toEqual([]);
-    const replies = await queuedWebhookCommentBodies();
-    expect(replies[0]).toContain("Approval recorded");
-    expect(replies[0]).toContain("gate update is queued");
+    expect(await queuedWebhookCommentBodies()).toEqual([]);
   });
 
   function checkRunRerequestedEvent(
