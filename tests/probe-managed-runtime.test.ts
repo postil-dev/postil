@@ -1,4 +1,7 @@
 import {expect, test} from "bun:test";
+import {readFileSync, mkdtempSync, writeFileSync, rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import {randomBytes} from "node:crypto";
 
 function probe(error: string, succeeds = false, stdoutError = false) {
@@ -21,6 +24,7 @@ for (const [error, category] of [
   ["Error: dial tcp: connection refused", "connectivity"],
   ["Error: remote command exited with non-zero exit code", "remote-execution"],
   ["Error: unrecognized provider failure", "unknown"],
+  ["Machine not ready, starting: lease unavailable; try again", "starting"],
 ]) {
   test(`runtime probe classifies ${category} without exposing provider output`, () => {
     const sensitive = randomBytes(32).toString("hex");
@@ -51,4 +55,82 @@ test("failed stdout is classified without exposing provider payloads", () => {
   expect(diagnostics).toContain("Runtime probe diagnostic terms: agent invalid json response.");
   expect(diagnostics).not.toContain(sensitive);
   expect(diagnostics).not.toContain("Error:");
+});
+
+test("readiness expiry names every pending ID and bounds a hung exec", () => {
+  const directory = mkdtempSync(join(tmpdir(), "postil-readiness-test-"));
+  try {
+    writeFileSync(join(directory, "flyctl"), "#!/bin/bash\nexec sleep 10\n", {mode: 0o700});
+    const started = performance.now();
+    const result = Bun.spawnSync(["bash", "-c", `
+      source scripts/probe-managed-runtime.sh
+      wait_for_managed_runtime 1 a1 b2
+    `], {env: {...process.env, PATH: `${directory}:${process.env.PATH}`}, stdout: "pipe", stderr: "pipe"});
+    expect(result.exitCode).toBe(1);
+    expect(performance.now() - started).toBeLessThan(2200);
+    expect(result.stderr.toString()).toContain("::error::Runtime readiness expired; machines never accepted exec: a1 b2.");
+    expect(result.stderr.toString().match(/::error::/g)).toHaveLength(1);
+    expect(result.stdout.toString()).toBe("");
+  } finally {
+    rmSync(join(directory, "flyctl"));
+    rmSync(directory, {recursive: true});
+  }
+});
+
+test("readiness retries only pending machines and discards successful stdout", () => {
+  const result = Bun.spawnSync(["bash", "-c", `
+    source scripts/probe-managed-runtime.sh
+    timeout() { shift; "$@"; }
+    flyctl() { [[ "$3" == a1 ]] && return 0; return 1; }
+    sleep() { SECONDS=$((SECONDS + $1)); }
+    wait_for_managed_runtime 6 a1 b2
+  `], {stdout: "pipe", stderr: "pipe"});
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("machines never accepted exec: b2.");
+  expect(result.stdout.toString()).toBe("");
+});
+
+test("shared feedback command accepts only unset and zero", () => {
+  for (const [value, expected] of [[undefined, "true"], ["0", "true"], ["1", "false"], ["", "false"], ["unexpected", "false"]]) {
+    const environment = {...process.env};
+    if (value === undefined) delete environment.POSTIL_REVIEW_FEEDBACK_ENABLED;
+    else environment.POSTIL_REVIEW_FEEDBACK_ENABLED = value;
+    const result = Bun.spawnSync(["bash", "-c", `source scripts/probe-managed-runtime.sh; eval "$MANAGED_FEEDBACK_OFF_COMMAND"`],
+      {env: environment, stdout: "pipe", stderr: "pipe"});
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe(expected!);
+  }
+});
+
+test("health check process groups stay aligned with fly.toml", () => {
+  const configuration = Bun.TOML.parse(readFileSync("fly.toml", "utf8")) as any;
+  const checkedGroups = new Set<string>();
+  if (configuration.http_service?.checks?.length) {
+    for (const group of configuration.http_service.processes) checkedGroups.add(group);
+  }
+  for (const service of configuration.services ?? []) {
+    if (service.http_checks?.length || service.tcp_checks?.length || service.checks?.length) {
+      for (const group of service.processes) checkedGroups.add(group);
+    }
+  }
+  for (const check of Object.values(configuration.checks ?? {}) as any[]) {
+    for (const group of check.processes ?? Object.keys(configuration.processes)) checkedGroups.add(group);
+  }
+  expect([...checkedGroups].sort()).toEqual(["web"]);
+});
+
+
+test("target probe budget stops serial retries before another exec", () => {
+  const result = Bun.spawnSync(["bash", "-c", `
+    source scripts/probe-managed-runtime.sh
+    timeout() { shift; "$@"; }
+    flyctl() { printf 'CALLED' >&2; return 1; }
+    sleep() { SECONDS=$((SECONDS + $1)); }
+    MANAGED_RUNTIME_PROBE_DEADLINE=$((SECONDS + 1))
+    probe_managed_runtime a1 true
+  `], {stdout: "pipe", stderr: "pipe"});
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("Managed runtime verification budget expired.");
+  expect(result.stderr.toString().match(/attempt/g)).toHaveLength(1);
+  expect(result.stderr.toString()).not.toContain("CALLED");
 });

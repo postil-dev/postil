@@ -161,6 +161,7 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
             printf '%s\\n' "$*" > "$RUNNER_TEMP/deploy-args"
             printf 'deploy' >> "$RUNNER_TEMP/updates" ;;
           "machine exec")
+            if [[ "$4" == true ]]; then return 0; fi
             if [[ "$4" == "bun run jobs:activate-release" ]]; then printf 'activate' >> "$RUNNER_TEMP/updates"; return 0; fi
             local count_file="$RUNNER_TEMP/exec-$3" count=0
             [[ ! -f "$count_file" ]] || read -r count < "$count_file"
@@ -1516,4 +1517,47 @@ describe("managed deployment contract", () => {
       expect(commands.map((command) => command[2])).toEqual(["db:migrate", "operational:indexes", "notifications:quiesce"]);
     }
   });
+});
+
+test("all feedback sites source the shared known-off command", () => {
+  for (const id of ["feedback-preflight", "verify", "runtime-read"]) {
+    const candidates = [...steps, ...workflow.jobs["runtime-diagnostics"].steps];
+    const step = id === "runtime-read"
+      ? workflow.jobs["runtime-diagnostics"].steps.find((step: any) => step.run?.includes("feedback_off="))
+      : candidates.find((step: any) => step.id === id);
+    expect(step.run).toContain("source scripts/probe-managed-runtime.sh");
+    expect(step.run).toContain('"${MANAGED_FEEDBACK_OFF_COMMAND}"');
+    expect(step.run).not.toContain("process.env.POSTIL_REVIEW_FEEDBACK_ENABLED");
+  }
+});
+
+test("target health rejects checkless web and permits checkless workers and monitor", () => {
+  const machines = fleet();
+  for (const machine of machines) {
+    if (machine.config.metadata.fly_process_group !== "web") machine.checks = [];
+  }
+  const accepted = runStep("verify", machines);
+  expect(accepted.code, accepted.error).toBe(0);
+  machines[0]!.checks = [];
+  const rejected = runStep("verify", machines);
+  expect(rejected.code).not.toBe(0);
+  expect(rejected.error).toContain(`Managed group web field checks.length failed on machines: ${machines[0]!.id}`);
+  expect(rejected.calls).toBe("");
+});
+
+test("target selection fails closed on empty or partial jq output before readiness", () => {
+  const verify = steps.find((step: any) => step.id === "verify")!.run!;
+  const selection = verify.slice(verify.indexOf("mapfile -t machine_ids"), verify.indexOf("for id in"));
+  for (const [selected, expected] of [[0, 5], [2, 5], [0, 0]]) {
+    const result = Bun.spawnSync(["bash", "-c", `
+      set -euo pipefail
+      machines='[]'
+      jq() { if [[ "$1" == -r ]]; then for ((i=0;i<${selected};i++)); do echo "a$i"; done; else echo ${expected}; fi; }
+      wait_for_managed_runtime() { echo 'UNEXPECTED PROBE'; }
+      ${selection}
+    `], {stdout: "pipe", stderr: "pipe"});
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.toString()).toContain(`selected ${selected} machines; expected ${expected}`);
+    expect(result.stdout.toString()).not.toContain("UNEXPECTED PROBE");
+  }
 });
