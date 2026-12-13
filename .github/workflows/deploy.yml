@@ -3,6 +3,11 @@ name: deploy
 on:
   workflow_dispatch:
     inputs:
+      runtime_diagnostics_only:
+        description: Read runtime configuration without building or replacing machines
+        required: false
+        default: false
+        type: boolean
       machine_ids:
         description: JSON array of the five approved postil-web Machine IDs
         required: true
@@ -48,6 +53,68 @@ permissions:
   actions: read
 
 jobs:
+  runtime-diagnostics:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_diagnostics_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      APPROVED_MACHINE_IDS: ${{ inputs.machine_ids }}
+      RETAINED_MACHINE_IDS: ${{ inputs.retained_machine_ids }}
+      ROLLBACK_SOURCE_IMAGE: ${{ inputs.rollback_source_image }}
+      TARGET_IMAGE: ""
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+      - name: Install checksum-pinned flyctl
+        env:
+          FLYCTL_VERSION: 0.4.71
+          FLYCTL_LINUX_X86_64_SHA256: a782dceed173d215c000ab94e2b08623c22267edff6d90ebe3010b3f9b671dc2
+        run: |
+          set -euo pipefail
+          archive="flyctl_${FLYCTL_VERSION}_Linux_x86_64.tar.gz"
+          curl --fail --location --silent --show-error --max-time 120 \
+            --output "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/superfly/flyctl/releases/download/v${FLYCTL_VERSION}/${archive}"
+          printf '%s  %s\n' "${FLYCTL_LINUX_X86_64_SHA256}" "${RUNNER_TEMP}/${archive}" \
+            | sha256sum --check --strict
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}" flyctl
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+      - name: Read feedback configuration on the approved fleet
+        id: runtime-diagnostics
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          source scripts/probe-managed-runtime.sh
+          source scripts/select-deploy-machines.sh
+          machines=$(read_deploy_machines active)
+          if ! jq -e --arg image "${ROLLBACK_SOURCE_IMAGE}" 'all(.[];
+            .state == "started" and
+            (.image_ref.registry + "/" + .image_ref.repository + "@" + .image_ref.digest) == $image
+          )' <<<"${machines}" >/dev/null; then
+            echo "::error::Diagnostic fleet does not match the approved source image."
+            exit 1
+          fi
+          mapfile -t machine_ids < <(jq -r '.[].id' <<<"${machines}")
+          for id in "${machine_ids[@]}"; do
+            printf 'Reading feedback runtime on managed machine %s.\n' "${id}"
+            if ! feedback_state=$(probe_managed_runtime "${id}" \
+              "${MANAGED_FEEDBACK_STATE_COMMAND}"); then
+              printf '::error::A managed machine did not report feedback runtime state. Machine %s observed state: unavailable.\n' "${id}"
+              exit 1
+            fi
+            case "${feedback_state}" in
+              off|unset) ;;
+              on)
+                printf '::error::A managed machine feedback runtime is enabled. Machine %s observed state: on.\n' "${id}"
+                exit 1 ;;
+              *)
+                printf '::error::A managed machine reported an unexpected feedback runtime value. Machine %s observed state: other.\n' "${id}"
+                exit 1 ;;
+            esac
+          done
+          echo "Read-only feedback runtime diagnostics passed on the approved fleet."
   deploy:
     runs-on: ubuntu-latest
     env:
@@ -62,7 +129,7 @@ jobs:
       TARGET_IMAGE: ${{ inputs.target_image }}
       ACCEPTANCE_CONTEXT: ${{ inputs.acceptance }}
     # Manual admission remains governed by the configured release switch.
-    if: vars.FLY_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch'
+    if: vars.FLY_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && !inputs.runtime_diagnostics_only
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -354,6 +421,7 @@ jobs:
         timeout-minutes: 2
         run: |
           set -euo pipefail
+          source scripts/probe-managed-runtime.sh
           source scripts/select-deploy-machines.sh
           machines=$(read_deploy_machines)
           if ! jq -e --arg approved "${APPROVED_MACHINE_IDS}" '
@@ -369,12 +437,21 @@ jobs:
           fi
           mapfile -t machine_ids < <(jq -r '.[].id' <<<"${machines}")
           for id in "${machine_ids[@]}"; do
-            if ! feedback_off=$(flyctl machine exec "${id}" \
-              "bun -e 'const value = process.env.POSTIL_REVIEW_FEEDBACK_ENABLED; process.stdout.write(value === undefined || value === \"0\" ? \"true\" : \"false\")'" \
-              --app postil-web --timeout 15 2>/dev/null) || [[ "${feedback_off}" != "true" ]]; then
-              echo "::error::A source machine did not prove feedback runtime is off."
+            if ! feedback_state=$(flyctl machine exec "${id}" \
+              "${MANAGED_FEEDBACK_STATE_COMMAND}" \
+              --app postil-web --timeout 15 2>/dev/null); then
+              printf '::error::A source machine did not report feedback runtime state. Machine %s observed state: unavailable.\n' "${id}"
               exit 1
             fi
+            case "${feedback_state}" in
+              off|unset) ;;
+              on)
+                printf '::error::A source machine feedback runtime is enabled. Machine %s observed state: on.\n' "${id}"
+                exit 1 ;;
+              *)
+                printf '::error::A source machine reported an unexpected feedback runtime value. Machine %s observed state: other.\n' "${id}"
+                exit 1 ;;
+            esac
           done
           echo "Source feedback runtime is off on all approved machines."
         env:
@@ -805,16 +882,9 @@ jobs:
             echo "::error::Release verification failed: fleet image, process, or hosted-inference configuration is inconsistent."
             exit 1
           fi
-          if ! jq -e 'all(.[] | select(.config.metadata.fly_platform_version == "v2");
-            .state == "started" and .host_status == "ok" and all(.checks[]?; .status == "passing")
-          )' <<<"${machines}" >/dev/null; then
-            echo "::error::Every managed target machine must be healthy."
-            exit 1
-          fi
           if ! jq -e --arg volume "${MONITOR_VOLUME_ID}" '
             [.[] | select(
               .config.metadata.fly_process_group == "monitor" and
-              .state == "started" and
               any(.config.mounts[]?;
                 (.path == "/var/lib/postil-monitor") and
                 ((.volume // .volume_id) == $volume)
@@ -830,12 +900,37 @@ jobs:
              .config.metadata.fly_process_group == "worker" or
              .config.metadata.fly_process_group == "monitor")
           ) | .id' <<<"${machines}")
+          managed_count=$(jq '[.[] | select(.config.metadata.fly_platform_version == "v2")] | length' <<<"${machines}")
+          if (( ${#machine_ids[@]} == 0 || ${#machine_ids[@]} != managed_count )); then
+            printf '::error::Managed runtime selection selected %s machines; expected %s (must be greater than zero).\n' "${#machine_ids[@]}" "${managed_count}"
+            exit 1
+          fi
+          # Worst-case default waits: 90 readiness + 60 health + 15 final read
+          # + 90 probes = 255 seconds, under 290 inside this five-minute step.
+          readiness_budget="${MANAGED_RUNTIME_READINESS_SECONDS-90}"
+          health_budget="${MANAGED_RUNTIME_HEALTH_SECONDS-60}"
+          wait_for_managed_runtime "${readiness_budget}" "${machine_ids[@]}"
+          wait_for_managed_runtime_health "${health_budget}"
+          MANAGED_RUNTIME_PROBE_DEADLINE=$((SECONDS + 90))
           for id in "${machine_ids[@]}"; do
-            if ! feedback_off=$(probe_managed_runtime "${id}" \
-              "bun -e 'process.stdout.write(process.env.POSTIL_REVIEW_FEEDBACK_ENABLED === \"0\" ? \"true\" : \"false\")'") || [[ "${feedback_off}" != "true" ]]; then
-              echo "::error::A target machine did not prove feedback runtime is off."
+            printf 'Verifying feedback runtime on managed machine %s.\n' "${id}"
+            if ! feedback_state=$(probe_managed_runtime "${id}" \
+              "${MANAGED_FEEDBACK_STATE_COMMAND}"); then
+              printf '::error::A target machine did not report feedback runtime state. Machine %s observed state: unavailable.\n' "${id}"
               exit 1
             fi
+            case "${feedback_state}" in
+              off) ;;
+              on)
+                printf '::error::A target machine feedback runtime is enabled. Machine %s observed state: on.\n' "${id}"
+                exit 1 ;;
+              unset)
+                printf '::error::A target machine did not receive the staged feedback flag. Machine %s observed state: unset.\n' "${id}"
+                exit 1 ;;
+              *)
+                printf '::error::A target machine reported an unexpected feedback runtime value. Machine %s observed state: other.\n' "${id}"
+                exit 1 ;;
+            esac
             if ! release_contract=$(probe_managed_runtime "${id}" \
               "bun -e 'const contract = [process.env.POSTIL_RELEASE_SHA, process.env.POSTIL_COMPATIBLE_SOURCE_RELEASE_SHA, process.env.POSTIL_RELEASE_PROTOCOL, process.env.POSTIL_MANAGED_RELEASE]; process.stdout.write(JSON.stringify(contract))'"); then
               echo "::error::A managed machine did not report its release contract."

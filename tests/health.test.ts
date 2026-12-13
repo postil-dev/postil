@@ -660,8 +660,10 @@ fi
       jobs: Record<string, { if?: string }>;
     };
     expect(Object.keys(deploy.on)).toEqual(["workflow_dispatch"]);
-    expect(Object.keys(deploy.jobs)).toEqual(["deploy"]);
+    expect(Object.keys(deploy.jobs)).toEqual(["runtime-diagnostics", "deploy"]);
+    expect(deploy.jobs["runtime-diagnostics"]!.if).toBe("github.event_name == 'workflow_dispatch' && inputs.runtime_diagnostics_only");
     expect(deploy.jobs.deploy!.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(deploy.jobs.deploy!.if).toContain("!inputs.runtime_diagnostics_only");
   });
 
   test("accepts deploy workflow runs only from the main deployment branch", async () => {

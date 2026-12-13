@@ -524,6 +524,10 @@ jobs:
               cat .cache/metrics.out
               exit 1
             fi
+            if grep -Eq '^postil_database_metrics_collection_up 0$' .cache/metrics.out; then
+              echo "Database metrics collection failed while the reachability probe succeeded"
+              exit 1
+            fi
             stale_found="${monitor_health_failed}"
             if ! grep -E '^postil_private_monitor_heartbeat_fresh 1$' .cache/metrics.out; then
               echo "Private monitor heartbeat is missing or stale"
