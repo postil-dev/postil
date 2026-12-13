@@ -99,13 +99,20 @@ jobs:
           mapfile -t machine_ids < <(jq -r '.[].id' <<<"${machines}")
           for id in "${machine_ids[@]}"; do
             printf 'Reading feedback runtime on managed machine %s.\n' "${id}"
-            if ! feedback_off=$(probe_managed_runtime "${id}" \
-              "${MANAGED_FEEDBACK_OFF_COMMAND}") || [[ "${feedback_off}" != "true" ]]; then
-              observed="${feedback_off}"
-              case "$observed" in true|false|"") ;; *) observed="" ;; esac
-              printf '::error::A managed machine did not prove feedback runtime is off. Machine %s observed value: %s.\n' "${id}" "$observed"
+            if ! feedback_state=$(probe_managed_runtime "${id}" \
+              "${MANAGED_FEEDBACK_STATE_COMMAND}"); then
+              printf '::error::A managed machine did not report feedback runtime state. Machine %s observed state: unavailable.\n' "${id}"
               exit 1
             fi
+            case "${feedback_state}" in
+              off|unset) ;;
+              on)
+                printf '::error::A managed machine feedback runtime is enabled. Machine %s observed state: on.\n' "${id}"
+                exit 1 ;;
+              *)
+                printf '::error::A managed machine reported an unexpected feedback runtime value. Machine %s observed state: other.\n' "${id}"
+                exit 1 ;;
+            esac
           done
           echo "Read-only feedback runtime diagnostics passed on the approved fleet."
   deploy:
@@ -430,14 +437,21 @@ jobs:
           fi
           mapfile -t machine_ids < <(jq -r '.[].id' <<<"${machines}")
           for id in "${machine_ids[@]}"; do
-            if ! feedback_off=$(flyctl machine exec "${id}" \
-              "${MANAGED_FEEDBACK_OFF_COMMAND}" \
-              --app postil-web --timeout 15 2>/dev/null) || [[ "${feedback_off}" != "true" ]]; then
-              observed="${feedback_off}"
-              case "$observed" in true|false|"") ;; *) observed="" ;; esac
-              printf '::error::A source machine did not prove feedback runtime is off. Machine %s observed value: %s.\n' "${id}" "$observed"
+            if ! feedback_state=$(flyctl machine exec "${id}" \
+              "${MANAGED_FEEDBACK_STATE_COMMAND}" \
+              --app postil-web --timeout 15 2>/dev/null); then
+              printf '::error::A source machine did not report feedback runtime state. Machine %s observed state: unavailable.\n' "${id}"
               exit 1
             fi
+            case "${feedback_state}" in
+              off|unset) ;;
+              on)
+                printf '::error::A source machine feedback runtime is enabled. Machine %s observed state: on.\n' "${id}"
+                exit 1 ;;
+              *)
+                printf '::error::A source machine reported an unexpected feedback runtime value. Machine %s observed state: other.\n' "${id}"
+                exit 1 ;;
+            esac
           done
           echo "Source feedback runtime is off on all approved machines."
         env:
@@ -868,11 +882,9 @@ jobs:
             echo "::error::Release verification failed: fleet image, process, or hosted-inference configuration is inconsistent."
             exit 1
           fi
-          verify_managed_runtime_health <<<"${machines}"
           if ! jq -e --arg volume "${MONITOR_VOLUME_ID}" '
             [.[] | select(
               .config.metadata.fly_process_group == "monitor" and
-              .state == "started" and
               any(.config.mounts[]?;
                 (.path == "/var/lib/postil-monitor") and
                 ((.volume // .volume_id) == $volume)
@@ -893,17 +905,31 @@ jobs:
             printf '::error::Managed runtime selection selected %s machines; expected %s (must be greater than zero).\n' "${#machine_ids[@]}" "${managed_count}"
             exit 1
           fi
-          MANAGED_RUNTIME_PROBE_DEADLINE=$((SECONDS + 175))
-          wait_for_managed_runtime "${MANAGED_RUNTIME_READINESS_SECONDS:-120}" "${machine_ids[@]}"
+          readiness_budget="${MANAGED_RUNTIME_READINESS_SECONDS:-120}"
+          readiness_deadline=$((SECONDS + readiness_budget))
+          wait_for_managed_runtime "${readiness_budget}" "${machine_ids[@]}"
+          remaining=$((readiness_deadline - SECONDS))
+          wait_for_managed_runtime_health "$((remaining > 0 ? remaining : 0))"
+          MANAGED_RUNTIME_PROBE_DEADLINE=$((SECONDS + 90))
           for id in "${machine_ids[@]}"; do
             printf 'Verifying feedback runtime on managed machine %s.\n' "${id}"
-            if ! feedback_off=$(probe_managed_runtime "${id}" \
-              "${MANAGED_FEEDBACK_OFF_COMMAND}") || [[ "${feedback_off}" != "true" ]]; then
-              observed="${feedback_off}"
-              case "$observed" in true|false|"") ;; *) observed="" ;; esac
-              printf '::error::A target machine did not prove feedback runtime is off. Machine %s observed value: %s.\n' "${id}" "$observed"
+            if ! feedback_state=$(probe_managed_runtime "${id}" \
+              "${MANAGED_FEEDBACK_STATE_COMMAND}"); then
+              printf '::error::A target machine did not report feedback runtime state. Machine %s observed state: unavailable.\n' "${id}"
               exit 1
             fi
+            case "${feedback_state}" in
+              off) ;;
+              on)
+                printf '::error::A target machine feedback runtime is enabled. Machine %s observed state: on.\n' "${id}"
+                exit 1 ;;
+              unset)
+                printf '::error::A target machine did not receive the staged feedback flag. Machine %s observed state: unset.\n' "${id}"
+                exit 1 ;;
+              *)
+                printf '::error::A target machine reported an unexpected feedback runtime value. Machine %s observed state: other.\n' "${id}"
+                exit 1 ;;
+            esac
             if ! release_contract=$(probe_managed_runtime "${id}" \
               "bun -e 'const contract = [process.env.POSTIL_RELEASE_SHA, process.env.POSTIL_COMPATIBLE_SOURCE_RELEASE_SHA, process.env.POSTIL_RELEASE_PROTOCOL, process.env.POSTIL_MANAGED_RELEASE]; process.stdout.write(JSON.stringify(contract))'"); then
               echo "::error::A managed machine did not report its release contract."

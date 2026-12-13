@@ -1,8 +1,17 @@
-# Known-off states are shared by preflight, diagnostics, and target verification.
-MANAGED_FEEDBACK_OFF_COMMAND="bun -e 'const value = process.env.POSTIL_REVIEW_FEEDBACK_ENABLED; process.stdout.write(value === undefined || value === \"0\" ? \"true\" : \"false\")'"
+# Unset means the staged flag has not reached the machine, so it cannot prove a target.
+MANAGED_FEEDBACK_STATE_COMMAND="bun -e 'const v = process.env.POSTIL_REVIEW_FEEDBACK_ENABLED; process.stdout.write(v === undefined ? \"unset\" : v === \"0\" ? \"off\" : v === \"1\" ? \"on\" : \"other\")'"
 
 # Only the web process declares health checks in fly.toml.
-verify_managed_runtime_health() {
+managed_runtime_health_failures() {
+  jq -e 'all(.[] | select(.config.metadata.fly_platform_version == "v2");
+    .state == "started" and .host_status == "ok" and
+    (if .config.metadata.fly_process_group == "web"
+      then ((.checks // [] | length) > 0 and all(.checks[]?; .status == "passing"))
+      else true end)
+  )' >/dev/null 2>/dev/null
+}
+
+report_managed_runtime_health() {
   local failures
   failures=$(jq -r '
     [.[] | select(.config.metadata.fly_platform_version == "v2") | . as $machine |
@@ -16,8 +25,45 @@ verify_managed_runtime_health() {
       {group: $group, field: ., id: $machine.id}] |
     group_by([.group, .field])[] |
     "::error::Managed group \(.[0].group) field \(.[0].field) failed on machines: \(map(.id) | join(" "))."
-  ') || return 1
+  ' 2>/dev/null) || {
+    echo '::error::Managed runtime health evaluation failed.' >&2
+    return 1
+  }
   [[ -z "$failures" ]] || { printf '%s\n' "$failures" >&2; return 1; }
+}
+
+# Reuse the latest fleet snapshot and refresh it while checks settle.
+wait_for_managed_runtime_health() {
+  local budget="$1" deadline remaining status
+  if [[ ! "$budget" =~ ^[0-9]+$ ]] || (( budget > 120 )); then
+    echo '::error::Runtime health requires a budget of 0 to 120 seconds.' >&2
+    return 1
+  fi
+  deadline=$((SECONDS + budget))
+  while :; do
+    if managed_runtime_health_failures <<<"$machines"; then
+      return 0
+    else
+      status=$?
+    fi
+    if (( status != 1 )); then
+      echo '::error::Managed runtime health evaluation failed.' >&2
+      return 1
+    fi
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      report_managed_runtime_health <<<"$machines"
+      return 1
+    fi
+    sleep "$((remaining < 5 ? remaining : 5))"
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || continue
+    export -f read_deploy_machines
+    if ! machines=$(timeout "${remaining}s" bash -c 'read_deploy_machines active' 2> >(classify_managed_runtime_error >&2)); then
+      echo '::error::Managed runtime health fleet read failed.' >&2
+      return 1
+    fi
+  done
 }
 
 # Probe unresolved machines concurrently so one round costs at most 15 seconds.

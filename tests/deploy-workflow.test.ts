@@ -89,7 +89,7 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
       : [{ name: "postil_monitor_state", region: "lhr", id: "vol_test" }]));
     const result = Bun.spawnSync(["bash", "-c", `
       date() { printf '%s\\n' "$TEST_NOW_EPOCH"; }
-      sleep() { printf '%s\\n' "$1" >> "$RUNNER_TEMP/sleeps"; }
+      sleep() { SECONDS=$((SECONDS + $1)); printf '%s\\n' "$1" >> "$RUNNER_TEMP/sleeps"; }
       timeout() { shift; "$@"; }
       bun() {
         if [[ "$*" == "scripts/restore-managed-fleet.ts same-job" ]]; then
@@ -185,9 +185,9 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
             fi
             if [[ "$4" == *'POSTIL_REVIEW_FEEDBACK_ENABLED'* ]]; then
               if jq -e --arg id "$3" '.[] | select(.id == $id and .feedback_runtime_on == true)' "$RUNNER_TEMP/machines.json" >/dev/null; then
-                printf 'false'
+                printf 'on'
               else
-                printf 'true'
+                jq -r --arg id "$3" '.[] | select(.id == $id) | .feedback_runtime_state // "off"' "$RUNNER_TEMP/machines.json" | tr -d '\n'
               fi
               return 0
             fi
@@ -222,6 +222,7 @@ function runStep(id: string, machines = fleet(), snapshot = fleet(), secrets = i
           *) return 98 ;;
         esac
       }
+      export -f flyctl
       ${script}
     `], {
       env: { ...process.env, RUNNER_TEMP: directory, GITHUB_OUTPUT: join(directory, "output"), GITHUB_ENV: join(directory, "env"),
@@ -273,7 +274,7 @@ describe("managed deployment contract", () => {
     const result = runStep("runtime-diagnostics", machines);
     expect(result.code).not.toBe(0);
     expect(result.stdout).toContain("Reading feedback runtime on managed machine a1.");
-    expect(result.stdout).toContain("A managed machine did not prove feedback runtime is off.");
+    expect(result.stdout).toContain("A managed machine feedback runtime is enabled.");
     expect(result.calls.trim().split("\n")).toEqual(["a0", "a1"]);
     expect(result.updates).toBe("");
   });
@@ -1216,7 +1217,7 @@ describe("managed deployment contract", () => {
     const runtimeOn = fleet(); Object.assign(runtimeOn[3]!, { feedback_runtime_on: true });
     const noRuntimeProof = runStep("verify", runtimeOn, fleet(), accepted, undefined, runtimeOn, undefined, {}, source);
     expect(noRuntimeProof.code).not.toBe(0);
-    expect(noRuntimeProof.stdout).toContain("target machine did not prove feedback runtime is off");
+    expect(noRuntimeProof.stdout).toContain("target machine feedback runtime is enabled");
 
     const rollbackCondition = steps.find(step => step.id === "rollback") as { if: string };
     expect(rollbackCondition.if).toContain("steps.verify.outcome == 'failure'");
@@ -1519,14 +1520,14 @@ describe("managed deployment contract", () => {
   });
 });
 
-test("all feedback sites source the shared known-off command", () => {
+test("all feedback sites source the shared feedback state command", () => {
   for (const id of ["feedback-preflight", "verify", "runtime-read"]) {
     const candidates = [...steps, ...workflow.jobs["runtime-diagnostics"].steps];
     const step = id === "runtime-read"
-      ? workflow.jobs["runtime-diagnostics"].steps.find((step: any) => step.run?.includes("feedback_off="))
+      ? workflow.jobs["runtime-diagnostics"].steps.find((step: any) => step.run?.includes("feedback_state="))
       : candidates.find((step: any) => step.id === id);
     expect(step.run).toContain("source scripts/probe-managed-runtime.sh");
-    expect(step.run).toContain('"${MANAGED_FEEDBACK_OFF_COMMAND}"');
+    expect(step.run).toContain('"${MANAGED_FEEDBACK_STATE_COMMAND}"');
     expect(step.run).not.toContain("process.env.POSTIL_REVIEW_FEEDBACK_ENABLED");
   }
 });
@@ -1543,6 +1544,10 @@ test("target health rejects checkless web and permits checkless workers and moni
   expect(rejected.code).not.toBe(0);
   expect(rejected.error).toContain(`Managed group web field checks.length failed on machines: ${machines[0]!.id}`);
   expect(rejected.calls).toBe("");
+  const sleeps = rejected.sleeps.trim().split("\n").map(Number);
+  expect(sleeps.length).toBeGreaterThan(1);
+  expect(sleeps.every(seconds => seconds > 0 && seconds <= 5)).toBe(true);
+  expect(sleeps.reduce((sum, seconds) => sum + seconds, 0)).toBeLessThanOrEqual(120);
 });
 
 test("target selection fails closed on empty or partial jq output before readiness", () => {
@@ -1560,4 +1565,56 @@ test("target selection fails closed on empty or partial jq output before readine
     expect(result.stdout.toString()).toContain(`selected ${selected} machines; expected ${expected}`);
     expect(result.stdout.toString()).not.toContain("UNEXPECTED PROBE");
   }
+});
+
+
+for (const site of ["feedback-preflight", "runtime-diagnostics", "verify"]) {
+  for (const state of ["off", "unset", "on", "other"]) {
+    test(`${site} applies its feedback acceptance rule to ${state}`, () => {
+      const machines = fleet();
+      Object.assign(machines[0]!, { feedback_runtime_state: state });
+      const result = runStep(site, machines);
+      const accepted = state === "off" || (state === "unset" && site !== "verify");
+      if (accepted) {
+        expect(result.code, result.stdout + result.error).toBe(0);
+      } else {
+        expect(result.code).not.toBe(0);
+        expect(result.stdout).toContain(`Machine a0 observed state: ${state}.`);
+        expect(result.stdout).toContain(state === "unset"
+          ? "did not receive the staged feedback flag"
+          : state === "on" ? "feedback runtime is enabled" : "unexpected feedback runtime value");
+      }
+      expect(result.updates).toBe("");
+    });
+  }
+}
+
+test("target health waits for web checks to appear without reporting transient errors", () => {
+  const initial = fleet();
+  initial[0]!.checks = [];
+  const result = runStep("verify", initial, fleet(), deployedSecrets, undefined, fleet());
+  expect(result.code, result.error + result.stdout).toBe(0);
+  expect(result.sleeps.trim()).toBe("5");
+  expect(result.error).toBe("");
+});
+
+test("target verification shares 120 seconds across readiness and health before a 90 second probe budget", () => {
+  const verify = steps.find(step => step.id === "verify")!.run!;
+  const start = verify.indexOf('readiness_budget=');
+  const finish = verify.indexOf('for id in', start);
+  const waitAndDeadline = verify.slice(start, finish);
+  const result = Bun.spawnSync(["bash", "-c", `
+    set -euo pipefail
+    SECONDS=0
+    machine_ids=(a0)
+    wait_for_managed_runtime() { [[ "$1" == 120 ]]; SECONDS=85; }
+    wait_for_managed_runtime_health() { [[ "$1" == 35 ]]; SECONDS=$((SECONDS + $1)); }
+    ${waitAndDeadline}
+    [[ "$SECONDS" == 120 ]]
+    (( MANAGED_RUNTIME_PROBE_DEADLINE - SECONDS <= 90 ))
+  `], {stdout: "pipe", stderr: "pipe"});
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  expect(verify.indexOf('Private monitor is not using')).toBeLessThan(start);
+  expect(verify.indexOf('Managed runtime selection selected')).toBeLessThan(start);
+  expect(waitAndDeadline.indexOf("MANAGED_RUNTIME_PROBE_DEADLINE")).toBeGreaterThan(waitAndDeadline.indexOf("wait_for_managed_runtime_health"));
 });
