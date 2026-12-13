@@ -907,8 +907,8 @@ jobs:
           fi
           # Worst-case default waits: 90 readiness + 60 health + 15 final read
           # + 90 probes = 255 seconds, under 290 inside this five-minute step.
-          readiness_budget="${MANAGED_RUNTIME_READINESS_SECONDS:-90}"
-          health_budget="${MANAGED_RUNTIME_HEALTH_SECONDS:-60}"
+          readiness_budget="${MANAGED_RUNTIME_READINESS_SECONDS-90}"
+          health_budget="${MANAGED_RUNTIME_HEALTH_SECONDS-60}"
           wait_for_managed_runtime "${readiness_budget}" "${machine_ids[@]}"
           wait_for_managed_runtime_health "${health_budget}"
           MANAGED_RUNTIME_PROBE_DEADLINE=$((SECONDS + 90))

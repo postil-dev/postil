@@ -262,3 +262,45 @@ test("final health refresh is bounded to 15 seconds and re-evaluates jq failures
   expect(result.stdout.toString()).toBe("");
   expect(result.stderr.toString()).toBe("::error::Managed runtime health evaluation failed.\n");
 });
+
+const invalidBudgets = ["08", "09", "099", "-1", "1e3", "", "121", "invalid", "18446744073709551616"];
+for (const kind of ["HEALTH", "READINESS"] as const) {
+  for (const value of [...invalidBudgets, "0", "8", "60", "120"]) {
+    const accepted = !invalidBudgets.includes(value) && (kind === "HEALTH" || value !== "0");
+    test(`${kind} budget ${JSON.stringify(value)} exits ${accepted ? 0 : 1}`, () => {
+      const result = Bun.spawnSync(["bash", "-c", `
+        set -euo pipefail
+        source scripts/probe-managed-runtime.sh
+        managed_runtime_health_failures() { return 0; }
+        timeout() { return 0; }
+        if [[ "$FIXTURE_KIND" == HEALTH ]]; then
+          machines='[]'
+          wait_for_managed_runtime_health "$MANAGED_RUNTIME_HEALTH_SECONDS"
+        else
+          wait_for_managed_runtime "$MANAGED_RUNTIME_READINESS_SECONDS" a1
+        fi
+      `], {env: {...process.env, FIXTURE_KIND: kind, [`MANAGED_RUNTIME_${kind}_SECONDS`]: value}, stdout: "pipe", stderr: "pipe"});
+      expect(result.exitCode).toBe(accepted ? 0 : 1);
+      expect(result.stdout.toString()).toBe("");
+      expect(result.stderr.toString()).toBe(accepted ? "" : `::error::MANAGED_RUNTIME_${kind}_SECONDS must be a canonical decimal integer from ${kind === "HEALTH" ? "0" : "1"} to 120 seconds${kind === "READINESS" ? "; machine IDs are required." : "."}\n`);
+    });
+  }
+}
+
+for (const value of ["08", "09", "099", "-1", "1e3", "", "invalid", "9223372036854775808", "18446744073709551616", "0", "8", "60", "120", "9223372036854775807"]) {
+  const valid = /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) <= 9223372036854775807n;
+  test(`probe deadline ${JSON.stringify(value)} validates before arithmetic`, () => {
+    const result = Bun.spawnSync(["bash", "-c", `
+      set -euo pipefail
+      source scripts/probe-managed-runtime.sh
+      SECONDS=0
+      timeout() { return 0; }
+      probe_managed_runtime a1 true
+    `], {env: {...process.env, MANAGED_RUNTIME_PROBE_DEADLINE: value}, stdout: "pipe", stderr: "pipe"});
+    expect(result.exitCode).toBe(valid && value !== "0" ? 0 : 1);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString()).toBe(!valid
+      ? "::error::MANAGED_RUNTIME_PROBE_DEADLINE must be a canonical decimal integer from 0 to 9223372036854775807 seconds.\n"
+      : value === "0" ? "::error::Managed runtime verification budget expired.\n" : "");
+  });
+}

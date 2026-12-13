@@ -34,9 +34,9 @@ report_managed_runtime_health() {
 
 # Reuse the latest fleet snapshot and refresh it while checks settle.
 wait_for_managed_runtime_health() {
-  local budget="$1" deadline remaining status limit
-  if [[ ! "$budget" =~ ^[0-9]+$ ]] || (( budget > 120 )); then
-    echo '::error::Runtime health requires a budget of 0 to 120 seconds.' >&2
+  local budget="${1-}" deadline remaining status limit
+  if [[ ! "$budget" =~ ^(0|[1-9][0-9]*)$ ]] || (( ${#budget} > 3 )) || (( budget > 120 )); then
+    echo '::error::MANAGED_RUNTIME_HEALTH_SECONDS must be a canonical decimal integer from 0 to 120 seconds.' >&2
     return 1
   fi
   deadline=$((SECONDS + budget))
@@ -84,10 +84,10 @@ wait_for_managed_runtime_health() {
 
 # Probe unresolved machines concurrently so one round costs at most 15 seconds.
 wait_for_managed_runtime() {
-  local budget="${1:-${MANAGED_RUNTIME_READINESS_SECONDS:-90}}"
+  local budget="${1-${MANAGED_RUNTIME_READINESS_SECONDS-90}}"
   shift
-  if [[ ! "$budget" =~ ^[1-9][0-9]*$ ]] || (( budget > 120 )) || (( $# == 0 )); then
-    echo '::error::Runtime readiness requires machine IDs and a budget of 1 to 120 seconds.' >&2
+  if [[ ! "$budget" =~ ^[1-9][0-9]*$ ]] || (( ${#budget} > 3 )) || (( budget > 120 )) || (( $# == 0 )); then
+    echo '::error::MANAGED_RUNTIME_READINESS_SECONDS must be a canonical decimal integer from 1 to 120 seconds; machine IDs are required.' >&2
     return 1
   fi
   local deadline=$((SECONDS + budget)) remaining limit id output status index
@@ -156,6 +156,14 @@ classify_managed_runtime_error() {
 probe_managed_runtime() {
   local attempt status output remaining
   local -a bounded=()
+  if [[ ${MANAGED_RUNTIME_PROBE_DEADLINE+x} ]]; then
+    if [[ ! "$MANAGED_RUNTIME_PROBE_DEADLINE" =~ ^(0|[1-9][0-9]*)$ ]] ||
+      (( ${#MANAGED_RUNTIME_PROBE_DEADLINE} > 19 )) ||
+      { (( ${#MANAGED_RUNTIME_PROBE_DEADLINE} == 19 )) && [[ "$MANAGED_RUNTIME_PROBE_DEADLINE" > 9223372036854775807 ]]; }; then
+      echo '::error::MANAGED_RUNTIME_PROBE_DEADLINE must be a canonical decimal integer from 0 to 9223372036854775807 seconds.' >&2
+      return 1
+    fi
+  fi
   for attempt in 1 2 3; do
     if [[ -n "${MANAGED_RUNTIME_PROBE_DEADLINE:-}" ]]; then
       remaining=$((MANAGED_RUNTIME_PROBE_DEADLINE - SECONDS))

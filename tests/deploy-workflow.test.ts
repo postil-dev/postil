@@ -1619,3 +1619,17 @@ test("target verification gives readiness and health separate budgets under 290 
   expect(verify.indexOf('Managed runtime selection selected')).toBeLessThan(start);
   expect(waitAndDeadline.indexOf("MANAGED_RUNTIME_PROBE_DEADLINE")).toBeGreaterThan(waitAndDeadline.indexOf("wait_for_managed_runtime_health"));
 });
+
+for (const kind of ["READINESS", "HEALTH"]) {
+  test(`target verification preserves an empty ${kind} override for validation`, () => {
+    const verify = steps.find(step => step.id === "verify")!.run!;
+    const start = verify.indexOf('readiness_budget=');
+    const finish = verify.indexOf('wait_for_managed_runtime "', start);
+    const result = Bun.spawnSync(["bash", "-c", `
+      set -euo pipefail
+      ${verify.slice(start, finish)}
+      [[ "$${kind.toLowerCase()}_budget" == "" ]]
+    `], {env: {...process.env, [`MANAGED_RUNTIME_${kind}_SECONDS`]: ""}, stdout: "pipe", stderr: "pipe"});
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+  });
+}
