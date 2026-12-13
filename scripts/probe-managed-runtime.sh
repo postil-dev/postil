@@ -34,7 +34,7 @@ report_managed_runtime_health() {
 
 # Reuse the latest fleet snapshot and refresh it while checks settle.
 wait_for_managed_runtime_health() {
-  local budget="$1" deadline remaining status
+  local budget="$1" deadline remaining status limit
   if [[ ! "$budget" =~ ^[0-9]+$ ]] || (( budget > 120 )); then
     echo '::error::Runtime health requires a budget of 0 to 120 seconds.' >&2
     return 1
@@ -51,24 +51,40 @@ wait_for_managed_runtime_health() {
       return 1
     fi
     remaining=$((deadline - SECONDS))
-    if (( remaining <= 0 )); then
-      report_managed_runtime_health <<<"$machines"
-      return 1
-    fi
-    sleep "$((remaining < 5 ? remaining : 5))"
+    # Keep at least one second for a read instead of sleeping to the deadline.
+    (( remaining > 1 )) || break
+    sleep "$((remaining > 5 ? 5 : remaining - 1))"
     remaining=$((deadline - SECONDS))
-    (( remaining > 0 )) || continue
+    (( remaining > 0 )) || break
+    limit=$((remaining < 15 ? remaining : 15))
     export -f read_deploy_machines
-    if ! machines=$(timeout "${remaining}s" bash -c 'read_deploy_machines active' 2> >(classify_managed_runtime_error >&2)); then
+    if ! machines=$(timeout "${limit}s" bash -c 'read_deploy_machines active' 2> >(classify_managed_runtime_error >&2)); then
       echo '::error::Managed runtime health fleet read failed.' >&2
       return 1
     fi
   done
+  # A failure verdict always uses one final fresh snapshot, even at zero budget.
+  export -f read_deploy_machines
+  if ! machines=$(timeout 15s bash -c 'read_deploy_machines active' 2> >(classify_managed_runtime_error >&2)); then
+    echo '::error::Managed runtime health fleet read failed.' >&2
+    return 1
+  fi
+  if managed_runtime_health_failures <<<"$machines"; then
+    return 0
+  else
+    status=$?
+  fi
+  if (( status != 1 )); then
+    echo '::error::Managed runtime health evaluation failed.' >&2
+    return 1
+  fi
+  report_managed_runtime_health <<<"$machines"
+  return 1
 }
 
 # Probe unresolved machines concurrently so one round costs at most 15 seconds.
 wait_for_managed_runtime() {
-  local budget="${1:-${MANAGED_RUNTIME_READINESS_SECONDS:-120}}"
+  local budget="${1:-${MANAGED_RUNTIME_READINESS_SECONDS:-90}}"
   shift
   if [[ ! "$budget" =~ ^[1-9][0-9]*$ ]] || (( budget > 120 )) || (( $# == 0 )); then
     echo '::error::Runtime readiness requires machine IDs and a budget of 1 to 120 seconds.' >&2

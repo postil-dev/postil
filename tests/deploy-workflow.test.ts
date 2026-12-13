@@ -1598,7 +1598,7 @@ test("target health waits for web checks to appear without reporting transient e
   expect(result.error).toBe("");
 });
 
-test("target verification shares 120 seconds across readiness and health before a 90 second probe budget", () => {
+test("target verification gives readiness and health separate budgets under 290 seconds", () => {
   const verify = steps.find(step => step.id === "verify")!.run!;
   const start = verify.indexOf('readiness_budget=');
   const finish = verify.indexOf('for id in', start);
@@ -1607,11 +1607,12 @@ test("target verification shares 120 seconds across readiness and health before 
     set -euo pipefail
     SECONDS=0
     machine_ids=(a0)
-    wait_for_managed_runtime() { [[ "$1" == 120 ]]; SECONDS=85; }
-    wait_for_managed_runtime_health() { [[ "$1" == 35 ]]; SECONDS=$((SECONDS + $1)); }
+    wait_for_managed_runtime() { [[ "$1" == 90 ]]; SECONDS=$((SECONDS + $1)); }
+    wait_for_managed_runtime_health() { [[ "$1" == 60 ]]; SECONDS=$((SECONDS + $1 + 15)); }
     ${waitAndDeadline}
-    [[ "$SECONDS" == 120 ]]
-    (( MANAGED_RUNTIME_PROBE_DEADLINE - SECONDS <= 90 ))
+    [[ "$SECONDS" == 165 ]]
+    (( MANAGED_RUNTIME_PROBE_DEADLINE - SECONDS == 90 ))
+    (( MANAGED_RUNTIME_PROBE_DEADLINE + 30 < 290 ))
   `], {stdout: "pipe", stderr: "pipe"});
   expect(result.exitCode, result.stderr.toString()).toBe(0);
   expect(verify.indexOf('Private monitor is not using')).toBeLessThan(start);

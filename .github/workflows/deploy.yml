@@ -905,11 +905,12 @@ jobs:
             printf '::error::Managed runtime selection selected %s machines; expected %s (must be greater than zero).\n' "${#machine_ids[@]}" "${managed_count}"
             exit 1
           fi
-          readiness_budget="${MANAGED_RUNTIME_READINESS_SECONDS:-120}"
-          readiness_deadline=$((SECONDS + readiness_budget))
+          # Worst-case default waits: 90 readiness + 60 health + 15 final read
+          # + 90 probes = 255 seconds, under 290 inside this five-minute step.
+          readiness_budget="${MANAGED_RUNTIME_READINESS_SECONDS:-90}"
+          health_budget="${MANAGED_RUNTIME_HEALTH_SECONDS:-60}"
           wait_for_managed_runtime "${readiness_budget}" "${machine_ids[@]}"
-          remaining=$((readiness_deadline - SECONDS))
-          wait_for_managed_runtime_health "$((remaining > 0 ? remaining : 0))"
+          wait_for_managed_runtime_health "${health_budget}"
           MANAGED_RUNTIME_PROBE_DEADLINE=$((SECONDS + 90))
           for id in "${machine_ids[@]}"; do
             printf 'Verifying feedback runtime on managed machine %s.\n' "${id}"

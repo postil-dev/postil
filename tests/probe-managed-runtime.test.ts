@@ -174,7 +174,7 @@ test("health only reports group, field and machine IDs after its budget expires"
     sleep() { SECONDS=$((SECONDS + $1)); }
     read_deploy_machines() { printf '%s' '${healthFixture()}'; }
     report_managed_runtime_health() {
-      [[ "$SECONDS" == 10 ]] || exit 99
+      [[ "$SECONDS" == 9 ]] || exit 99
       unset -f report_managed_runtime_health
       source scripts/probe-managed-runtime.sh
       report_managed_runtime_health
@@ -197,7 +197,7 @@ test("jq failure reports a fixed health evaluation error without raw diagnostics
   expect(result.stderr.toString()).toBe("::error::Managed runtime health evaluation failed.\n");
 });
 
-test("health fleet refresh is bounded by the remaining readiness time", () => {
+test("health fleet refresh is bounded by the remaining health time", () => {
   const result = Bun.spawnSync(["bash", "-c", `
     source scripts/probe-managed-runtime.sh
     machines='${healthFixture()}'
@@ -209,4 +209,56 @@ test("health fleet refresh is bounded by the remaining readiness time", () => {
   expect(result.exitCode).toBe(1);
   expect(result.stderr.toString()).toBe("::error::Managed runtime health fleet read failed.\n");
   expect(result.stdout.toString()).toBe("");
+});
+
+for (const [group, state, host, checks, expected] of [
+  ["web", "started", "ok", [], 1],
+  ["worker", "started", "ok", [], 0],
+  ["monitor", "started", "ok", [], 0],
+  ["web", "started", "ok", [{status: "critical"}], 1],
+  ["web", "started", "ok", [{status: "passing"}], 0],
+  ["worker", "stopped", "ok", [], 1],
+  ["monitor", "started", "degraded", [], 1],
+] as const) {
+  test(`health predicate evaluates ${group}/${state}/${host}/${JSON.stringify(checks)}`, () => {
+    const machines = JSON.parse(healthFixture());
+    Object.assign(machines[0], {state, host_status: host, checks});
+    machines[0].config.metadata.fly_process_group = group;
+    const result = Bun.spawnSync(["bash", "-c", `
+      source scripts/probe-managed-runtime.sh
+      managed_runtime_health_failures
+    `], {stdin: Buffer.from(JSON.stringify(machines)), stdout: "pipe", stderr: "pipe"});
+    expect(result.exitCode).toBe(expected);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString()).toBe("");
+  });
+}
+
+for (const budget of [0, 1, 2]) {
+  test(`health refreshes before failure with a ${budget} second budget`, () => {
+    const result = Bun.spawnSync(["bash", "-c", `
+      set -euo pipefail
+      source scripts/probe-managed-runtime.sh
+      machines='${healthFixture()}'
+      sleep() { (( $1 < ${budget} )); SECONDS=$((SECONDS + $1)); }
+      read_deploy_machines() { [[ "$1" == active ]]; printf '%s' '${healthFixture([{status: "passing"}])}'; }
+      wait_for_managed_runtime_health ${budget}
+    `], {stdout: "pipe", stderr: "pipe"});
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString()).toBe("");
+  });
+}
+
+test("final health refresh is bounded to 15 seconds and re-evaluates jq failures", () => {
+  const result = Bun.spawnSync(["bash", "-c", `
+    source scripts/probe-managed-runtime.sh
+    machines='${healthFixture()}'
+    timeout() { [[ "$1" == 15s ]] || exit 99; shift; "$@"; }
+    read_deploy_machines() { printf 'invalid json'; }
+    wait_for_managed_runtime_health 0
+  `], {stdout: "pipe", stderr: "pipe"});
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout.toString()).toBe("");
+  expect(result.stderr.toString()).toBe("::error::Managed runtime health evaluation failed.\n");
 });
