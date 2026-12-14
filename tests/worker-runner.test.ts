@@ -27,6 +27,7 @@ const finiteRetrySchedules: Array<{
 const failureFollowups: Array<Record<string, unknown>> = [];
 const permanentFailures: number[] = [];
 const failureDeadlines: Array<Date | undefined> = [];
+const attemptPreservations: Array<boolean | undefined> = [];
 const retriedIndefinitely: Array<{
   id: number;
   error: string;
@@ -55,6 +56,7 @@ let gateStateSyncRun: (() => Promise<void>) | undefined;
 let publicationLifecycleActivated = true;
 let gateJobLeaseActive = true;
 let cleanupRun: (() => Promise<void>) | undefined;
+let findingFeedbackRun: (() => Promise<void>) | undefined;
 let webhookDeliveryLoadError: Error | undefined;
 let webhookDeliveryToLoad:
   | { deliveryId: string; event: string; action: string | null; payload: unknown }
@@ -200,11 +202,13 @@ mock.module("@/lib/queue", () => ({
     options?: {
       permanent?: boolean;
       retryAt?: Date;
+      preserveAttempts?: boolean;
       failureFollowup?: { kind: "respond-failure-comment"; payload: Record<string, unknown>; maxAttempts: number };
     },
   ) => {
     failed.push({ id: job.id, error });
     failureDeadlines.push(options?.retryAt);
+    attemptPreservations.push(options?.preserveAttempts);
     if (sqlFailurePool) return sqlQueue.failJob(sqlFailurePool, job, error, options);
     if (options?.permanent) permanentFailures.push(job.id);
     if (options?.failureFollowup) {
@@ -351,6 +355,12 @@ mock.module("@/worker/gate-state-sync", () => ({
   },
 }));
 
+mock.module("@/lib/finding-feedback", () => ({
+  reconcileFindingFeedbackReactions: async () => {
+    await findingFeedbackRun?.();
+  },
+}));
+
 mock.module("@/worker/gate-enforcement-sweep", () => ({
   runGateEnforcementSweepJob: async () => null,
 }));
@@ -391,6 +401,7 @@ beforeEach(() => {
   failureFollowups.length = 0;
   permanentFailures.length = 0;
   failureDeadlines.length = 0;
+  attemptPreservations.length = 0;
   sqlFailurePool = undefined;
   retriedIndefinitely.length = 0;
   shutdownRequeues.length = 0;
@@ -413,6 +424,7 @@ beforeEach(() => {
   publicationLifecycleActivated = true;
   gateJobLeaseActive = true;
   cleanupRun = async () => undefined;
+  findingFeedbackRun = async () => undefined;
   webhookDeliveryLoadError = undefined;
   webhookDeliveryToLoad = undefined;
   webhookDispatchError = undefined;
@@ -1402,6 +1414,43 @@ describe("GitHub rate-limit finite runner handoff", () => {
     expect(failureDeadlines).toEqual([undefined]);
     expect(failureFollowups).toHaveLength(1);
   });
+
+  const findingFeedbackJob = (id: number): ClaimedJob => ({
+    ...reviewJob(id),
+    kind: "finding-feedback-reconciliation",
+    payload: { findingPublicationId: 7 },
+    maxAttempts: 5,
+  });
+
+  for (const [label, offsetMs, waits] of [
+    ["future", 600_000, true],
+    ["absent", undefined, false],
+    ["invalid", Number.NaN, false],
+    ["past", -60_000, false],
+    ["beyond one hour", 2 * 60 * 60_000, false],
+  ] as const) {
+    test(`finding feedback reconciliation ${label} rate limit ${waits ? "waits without spending an attempt" : "keeps ordinary retries"}`, async () => {
+      const retryAt = offsetMs === undefined ? undefined : new Date(Date.now() + offsetMs);
+      findingFeedbackRun = async () => {
+        throw new GitHubHttpError(403, "API rate limit exceeded", retryAt);
+      };
+      await runClaimedJob(findingFeedbackJob(204), "rate-worker", "worker");
+      expect(failed).toHaveLength(1);
+      expect(failureDeadlines).toEqual([waits ? retryAt : undefined]);
+      expect(attemptPreservations).toEqual([waits ? true : undefined]);
+      expect(permanentFailures).toEqual([]);
+      expect(retriedIndefinitely).toEqual([]);
+      expect(completed).toEqual([]);
+    });
+  }
+
+  test("finding feedback reconciliation keeps its attempt for other errors", async () => {
+    findingFeedbackRun = async () => { throw new Error("GitHub feedback authorization is unavailable"); };
+    await runClaimedJob(findingFeedbackJob(205), "rate-worker", "worker");
+    expect(failureDeadlines).toEqual([undefined]);
+    expect(attemptPreservations).toEqual([undefined]);
+  });
+
 });
 
 
@@ -1445,3 +1494,42 @@ for (const kind of ["review", "review-feedback"] as const) {
     }
   }, 60_000);
 }
+
+const retainedFindingFeedbackSqlTest = process.env.POSTIL_TEST_DATABASE_URL && process.env.POSTIL_KEEP_TEST_DATABASE === "1" ? test : test.skip;
+retainedFindingFeedbackSqlTest("GitHub rate-limit finding reconciliation pipeline waits for the reset without spending attempts", async () => {
+  const db = await createEphemeralDatabase("rate_finding_feedback");
+  const originalFetch = globalThis.fetch;
+  const reset = Math.floor(Date.now() / 1000) + 600;
+  try {
+    sqlFailurePool = db.pool;
+    const id = await sqlQueue.enqueueJob(db.pool, "finding-feedback-reconciliation", { findingPublicationId: 7 });
+    findingFeedbackRun = async () => {
+      throw new GitHubHttpError(403, "API rate limit exceeded", new Date(reset * 1000 + 1000));
+    };
+    for (const worker of ["rate-pipeline", "rate-pipeline-again"]) {
+      const job = (await sqlQueue.claimJob(db.pool, worker, ["finding-feedback-reconciliation"]))!;
+      expect(job.id).toBe(id);
+      expect(job.attempts).toBe(1);
+      await runClaimedJob(job, worker, "worker");
+      const row = (await db.pool.query("SELECT status, attempts, run_after, locked_by FROM jobs WHERE id = $1", [id])).rows[0];
+      expect(row).toMatchObject({ status: "queued", attempts: 0, locked_by: null });
+      expect(row.run_after.getTime()).toBeGreaterThanOrEqual(reset * 1000 + 1000);
+      expect(row.run_after.getTime()).toBeLessThanOrEqual(reset * 1000 + 2000);
+      expect(await sqlQueue.claimJob(db.pool, "early-pipeline", ["finding-feedback-reconciliation"])).toBeNull();
+      await db.pool.query("UPDATE jobs SET run_after = now() WHERE id = $1", [id]);
+    }
+
+    findingFeedbackRun = async () => { throw new Error("GitHub feedback authorization is unavailable"); };
+    const job = (await sqlQueue.claimJob(db.pool, "rate-pipeline", ["finding-feedback-reconciliation"]))!;
+    expect(job.attempts).toBe(1);
+    await runClaimedJob(job, "rate-pipeline", "worker");
+    const row = (await db.pool.query("SELECT status, attempts, locked_by FROM jobs WHERE id = $1", [id])).rows[0];
+    expect(row).toEqual({ status: "queued", attempts: 1, locked_by: null });
+    expect(retriedIndefinitely).toEqual([]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlFailurePool = undefined;
+    await db.drop();
+    process.stderr.write(`Preserved pipeline test database ${db.databaseName}\n`);
+  }
+}, 60_000);

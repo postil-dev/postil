@@ -133,6 +133,26 @@ interface JobContinuation {
   runAfter?: Date;
 }
 
+/** Longest wait a GitHub rate limit may impose on one reconciliation job. */
+const RECONCILIATION_RATE_LIMIT_MAX_WAIT_MS = 60 * 60_000;
+
+/** A rate-limit reset worth waiting for on a reconciliation job, if any. */
+function reconciliationRateLimitDeadline(
+  kind: ClaimedJob["kind"],
+  error: unknown,
+): Date | undefined {
+  if (
+    kind !== "finding-feedback-reconciliation" ||
+    !(error instanceof GitHubHttpError) ||
+    !error.retryAt ||
+    !Number.isFinite(error.retryAt.getTime())
+  ) {
+    return undefined;
+  }
+  const wait = error.retryAt.getTime() - Date.now();
+  return wait > 0 && wait <= RECONCILIATION_RATE_LIMIT_MAX_WAIT_MS ? error.retryAt : undefined;
+}
+
 async function handleJob(
   job: ClaimedJob,
   processGroup: ObservabilityProcessGroup,
@@ -406,6 +426,7 @@ export async function runClaimedJob(
       (job.kind === "github-reaction" && !malformedGithubReaction) ||
       err instanceof ReviewPublicationReconciliationError ||
       err instanceof PublicationLifecycleReleaseDarkError;
+    const reconciliationRateLimit = reconciliationRateLimitDeadline(job.kind, err);
     const outcome = reconcileIndefinitely
       ? await retryJobIndefinitely(
           getPool(),
@@ -422,6 +443,11 @@ export async function runClaimedJob(
           ...(["review", FEEDBACK_REVIEW_JOB_KIND].includes(job.kind) &&
           err instanceof GitHubHttpError && err.retryAt && Number.isFinite(err.retryAt.getTime())
             ? { retryAt: err.retryAt } : {}),
+          // A queued reconciliation job blocks its next scheduling, so it waits
+          // out the rate limit itself instead of spending attempts on it.
+          ...(reconciliationRateLimit
+            ? { retryAt: reconciliationRateLimit, preserveAttempts: true }
+            : {}),
           ...(job.kind === "respond"
             ? {
                 failureFollowup: {
