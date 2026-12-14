@@ -559,6 +559,40 @@ console.log("fixture-key");
     expect(result.stdout).toContain("served_pr_title=Preserve feedback mode during compatible releases");
   }, 120_000);
 
+  test("base mode stops before loading a credential when the head has no changes", async () => {
+    const repo = await createCommittedFixtureRepo("empty-base-diff");
+    const base = await runCapture(["git", "rev-parse", "HEAD"], repo);
+    const unchangedHead = await commitIndex(repo, base);
+
+    const stopped = await runLocalReview(repo, "0", 2, {
+      args: ["--base", base, "--head", unchangedHead],
+      env: { MODEL_API_KEY: "", POSTIL_API_KEY: "", OPENROUTER_API_KEY: "" },
+      includeTarget: false,
+    });
+
+    expect(stopped.stderr).toContain(
+      `local review stopped: ${unchangedHead} has no changes relative to ${base}; nothing to review`,
+    );
+    expect(stopped.stderr).not.toContain("provider or model output failed");
+    expect(stopped.stdout).not.toContain("provider or model output failed");
+    expect(await Bun.file(secretsInvocationMarker).exists()).toBe(false);
+    expect(await Bun.file(invocationMarker).exists()).toBe(false);
+
+    await writeFile(join(repo, "app.txt"), "stable\nchanged\nselected-head\n");
+    await run(["git", "add", "app.txt"], repo);
+    const changedHead = await commitIndex(repo, unchangedHead);
+
+    const reviewed = await runLocalReview(repo, "0", 0, {
+      args: ["--base", base, "--head", changedHead],
+      includeTarget: false,
+    });
+
+    expect(reviewed.stderr).not.toContain("local review stopped");
+    expect(reviewed.stdout).toContain(`head=${changedHead}`);
+    expect(reviewed.stdout).toContain("Gate: passed");
+    expect(JSON.parse(await readFile(invocationMarker, "utf8")).credential).toBe("fixture-key");
+  }, 120_000);
+
   test("diff-file mode continues to serve repository context from the working tree", async () => {
     const repo = await createFixtureRepo("diff-file-working-tree");
     await writeFile(join(repo, "app.txt"), "working-tree-context\n");

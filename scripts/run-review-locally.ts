@@ -195,9 +195,8 @@ export function parseArgs(argv: string[]): CliOptions {
   };
 }
 
-export async function runHarness(options: CliOptions): Promise<RunResult> {
+export async function runHarness(options: CliOptions, diffText: string): Promise<RunResult> {
   await assertGitRepository(options.repoPath);
-  const diffText = await acquireDiff(options.repoPath, options.target);
   const selectedHead = options.target.kind === "base" ? options.target.head : "HEAD";
   const headSha = await gitMaybe(
     options.repoPath,
@@ -904,7 +903,16 @@ async function acquireDiff(repoPath: string, target: DiffTarget): Promise<string
           "--no-textconv",
           `${target.base}...${target.head}`,
         ];
-  return git(repoPath, args);
+  const diffText = await git(repoPath, args);
+  // The worker lists changed files from the merge base while this harness
+  // serves base content from the base tip. With identical trees that review
+  // cannot complete, so stop before a credential or database is spent.
+  if (target.kind === "base" && !diffText) {
+    throw new Error(
+      `local review stopped: ${target.head} has no changes relative to ${target.base}; nothing to review`,
+    );
+  }
+  return diffText;
 }
 
 async function serveRepoFile(
@@ -1406,8 +1414,9 @@ if (import.meta.main) {
     const options = parseArgs(process.argv.slice(2));
     cleanupPostil = await ensureTrustedPostilExecutable();
     clearInjectedGitEnvironment();
+    const diffText = await acquireDiff(options.repoPath, options.target);
     await ensureLocalModelCredential();
-    const result = await runHarness(options);
+    const result = await runHarness(options, diffText);
     console.log("");
     console.log(formatRunSummary(result));
     const hasFindings = (result.envelope?.findings.length ?? 0) > 0;
