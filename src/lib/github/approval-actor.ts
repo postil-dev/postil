@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { getDb, schema, type Database } from "@/lib/db";
 import type { ApprovalActor } from "@/lib/finding-approvals";
 import { apiBase } from "@/lib/github/app-auth";
+import { githubResponseError, GithubRateLimitError } from "@/lib/github/rate-limit";
 
 interface ApprovalReviewAccount {
   orgId: number;
@@ -24,7 +25,8 @@ interface GithubMembershipResponse {
 export type LiveAdminVerification =
   | { outcome: "authorized" }
   | { outcome: "denied" }
-  | { outcome: "unavailable" };
+  /** `rateLimit` is present only when GitHub answered with a rate limit. */
+  | { outcome: "unavailable"; rateLimit?: { status: number; retryAt: Date } };
 
 /**
  * Verify present GitHub administrator authority without writing local users
@@ -98,7 +100,16 @@ export async function verifyLiveGithubAdmin(
     return { outcome: "unavailable" };
   }
   if (response.status === 404) return { outcome: "denied" };
-  if (!response.ok) return { outcome: "unavailable" };
+  if (!response.ok) {
+    // Authority stays unconfirmed; only the reset time is kept for a caller
+    // that can wait for the limit instead of retrying into it.
+    const rateLimit = response.status === 403 || response.status === 429
+      ? await githubResponseError("org membership lookup", response.clone()).catch(() => undefined)
+      : undefined;
+    return rateLimit instanceof GithubRateLimitError && Number.isFinite(rateLimit.retryAt.getTime())
+      ? { outcome: "unavailable", rateLimit: { status: response.status, retryAt: rateLimit.retryAt } }
+      : { outcome: "unavailable" };
+  }
 
   let membership: GithubMembershipResponse;
   try {

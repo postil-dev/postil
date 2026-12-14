@@ -57,6 +57,7 @@ let publicationLifecycleActivated = true;
 let gateJobLeaseActive = true;
 let cleanupRun: (() => Promise<void>) | undefined;
 let findingFeedbackRun: (() => Promise<void>) | undefined;
+let reviewFeedbackRun: (() => Promise<void>) | undefined;
 let webhookDeliveryLoadError: Error | undefined;
 let webhookDeliveryToLoad:
   | { deliveryId: string; event: string; action: string | null; payload: unknown }
@@ -361,6 +362,14 @@ mock.module("@/lib/finding-feedback", () => ({
   },
 }));
 
+const realReviewFeedback = await import("@/lib/review-feedback");
+mock.module("@/lib/review-feedback", () => ({
+  ...realReviewFeedback,
+  reconcileReviewFeedback: async () => {
+    await reviewFeedbackRun?.();
+  },
+}));
+
 mock.module("@/worker/gate-enforcement-sweep", () => ({
   runGateEnforcementSweepJob: async () => null,
 }));
@@ -425,6 +434,7 @@ beforeEach(() => {
   gateJobLeaseActive = true;
   cleanupRun = async () => undefined;
   findingFeedbackRun = async () => undefined;
+  reviewFeedbackRun = async () => undefined;
   webhookDeliveryLoadError = undefined;
   webhookDeliveryToLoad = undefined;
   webhookDispatchError = undefined;
@@ -1449,6 +1459,46 @@ describe("GitHub rate-limit finite runner handoff", () => {
     await runClaimedJob(findingFeedbackJob(205), "rate-worker", "worker");
     expect(failureDeadlines).toEqual([undefined]);
     expect(attemptPreservations).toEqual([undefined]);
+  });
+
+  const reviewFeedbackJob = (id: number): ClaimedJob => ({
+    ...reviewJob(id),
+    kind: "review-feedback-reconciliation",
+    payload: { githubRepoId: 71, installationId: 81, prNumber: 17 },
+    maxAttempts: 5,
+  });
+
+  for (const [label, offsetMs, waits] of [
+    ["future", 600_000, true],
+    ["absent", undefined, false],
+    ["invalid", Number.NaN, false],
+    ["past", -60_000, false],
+    ["beyond one hour", 2 * 60 * 60_000, false],
+  ] as const) {
+    test(`review feedback reconciliation ${label} rate limit ${waits ? "waits without spending an attempt" : "keeps ordinary retries"}`, async () => {
+      const retryAt = offsetMs === undefined ? undefined : new Date(Date.now() + offsetMs);
+      reviewFeedbackRun = async () => {
+        throw new GitHubHttpError(403, "GitHub org membership lookup rate limited", retryAt);
+      };
+      await runClaimedJob(reviewFeedbackJob(206), "rate-worker", "worker");
+      expect(failed).toHaveLength(1);
+      expect(failureDeadlines).toEqual([waits ? retryAt : undefined]);
+      expect(attemptPreservations).toEqual([waits ? true : undefined]);
+      expect(permanentFailures).toEqual([]);
+      expect(retriedIndefinitely).toEqual([]);
+      expect(completed).toEqual([]);
+    });
+  }
+
+  test("review feedback reconciliation keeps ordinary failures for an unconfirmed authority", async () => {
+    reviewFeedbackRun = async () => { throw new Error("review feedback actor authority is unavailable"); };
+    await runClaimedJob(reviewFeedbackJob(207), "rate-worker", "worker");
+    expect(failed).toEqual([{ id: 207, error: "review feedback actor authority is unavailable" }]);
+    expect(failureDeadlines).toEqual([undefined]);
+    expect(attemptPreservations).toEqual([undefined]);
+    expect(permanentFailures).toEqual([]);
+    expect(retriedIndefinitely).toEqual([]);
+    expect(completed).toEqual([]);
   });
 
 });

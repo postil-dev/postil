@@ -7,7 +7,7 @@ import { getDb, getPool } from "@/lib/db";
 import { captureDiagnosticBestEffort } from "@/lib/diagnostic-archive";
 import { getInstallationToken } from "@/lib/github/app-auth";
 import { verifyLiveGithubAdmin } from "@/lib/github/approval-actor";
-import { getPullRequestReviewContext } from "@/lib/github/checks";
+import { getPullRequestReviewContext, GitHubHttpError } from "@/lib/github/checks";
 import { isGratitudeOnly, isPostilBotLogin } from "@/lib/github/conversation";
 import { readGitHubReviewFeedback, type ReviewFeedbackActor } from "@/lib/github/publication-threads";
 import { parsePostilApproveCommand, parsePostilDismissCommand, isPostilReviewCommand } from "@/lib/mentions";
@@ -354,7 +354,15 @@ export async function reconcileReviewFeedback(
       if (cached?.login === actor.login) return cached.authorized;
       if (authority.size >= 20) throw new Error("review feedback exceeds 20 human actors");
       const result = await verifyLiveGithubAdmin(repository!, actor, repository!.fullName, token, signal);
-      if (result.outcome === "unavailable") throw new Error("review feedback actor authority is unavailable");
+      if (result.outcome === "unavailable") {
+        // The actor stays unauthorized. A GitHub rate limit keeps its reset
+        // time so the runner can wait for it instead of spending attempts.
+        if (result.rateLimit && Number.isFinite(result.rateLimit.retryAt.getTime())) {
+          throw new GitHubHttpError(result.rateLimit.status,
+            `GitHub org membership lookup rate limited until ${result.rateLimit.retryAt.toISOString()}`, result.rateLimit.retryAt);
+        }
+        throw new Error("review feedback actor authority is unavailable");
+      }
       const value = result.outcome === "authorized";
       authority.set(actor.id, { login: actor.login, authorized: value });
       return value;
