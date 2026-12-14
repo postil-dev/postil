@@ -3323,6 +3323,57 @@ describeDb("webhook handler behaviour", () => {
     expect(await scheduleFindingFeedbackReconciliationJobs(pool, now, now)).toBe(1);
   });
 
+  test("queues one job per publication when two schedulers overlap", async () => {
+    const orgId = await seedOrg();
+    const inst = await seedInstallation(orgId, 710);
+    const repoId = await seedRepo(inst, 7010, "octo/finding-feedback");
+    const publicationId = await seedPublishedFinding(repoId);
+    const now = new Date();
+    let release!: () => void;
+    let reachedInsert!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const paused = new Promise<void>((resolve) => { reachedInsert = resolve; });
+    // The first scheduler has read the queue and is about to insert its job.
+    const pauseBeforeInsert = async (text: string) => {
+      if (text.includes("INSERT INTO jobs")) {
+        reachedInsert();
+        await released;
+      }
+    };
+    const held = await pool.connect();
+    const pausedClient = {
+      query: async (text: string, params?: unknown[]) => {
+        await pauseBeforeInsert(text);
+        return held.query(text, params);
+      },
+      release: () => held.release(),
+    };
+    const pausedPool = {
+      connect: async () => pausedClient,
+    } as unknown as typeof pool;
+
+    const first = scheduleFindingFeedbackReconciliationJobs(pausedPool, now);
+    await paused;
+    let secondSettled = false;
+    const second = scheduleFindingFeedbackReconciliationJobs(pool, now).then((count) => {
+      secondSettled = true;
+      return count;
+    });
+    await pool.query("SELECT 1");
+    expect(secondSettled).toBe(false);
+    release();
+
+    expect(await first).toBe(1);
+    expect(await second).toBe(0);
+    const jobs = await pool.query(
+      `SELECT count(*)::int AS count FROM jobs
+        WHERE kind = 'finding-feedback-reconciliation'
+          AND payload->>'findingPublicationId' = $1`,
+      [String(publicationId)],
+    );
+    expect(jobs.rows).toEqual([{ count: 1 }]);
+  });
+
   test("bounds watchdog feedback scheduling and queues one privacy-safe weekly digest", async () => {
     const orgId = await seedOrg();
     const inst = await seedInstallation(orgId, 710);

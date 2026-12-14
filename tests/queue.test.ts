@@ -1257,6 +1257,28 @@ describeDb("postgres job queue", () => {
     expect(await claimJob(pool, "w")).toBeNull();
   });
 
+  test("failJob refunds the attempt only while waiting for a future reset", async () => {
+    for (const [options, attempts] of [
+      [{ retryAt: new Date(Date.now() + 600_000), preserveAttempts: true }, 0],
+      [{ retryAt: new Date(Date.now() + 600_000) }, 1],
+      [{ retryAt: new Date(Date.now() - 60_000), preserveAttempts: true }, 1],
+      [{ preserveAttempts: true }, 1],
+    ] as const) {
+      await pool.query("DELETE FROM jobs WHERE kind = 'finding-feedback-reconciliation'");
+      await enqueueJob(pool, "finding-feedback-reconciliation", { findingPublicationId: 7 }, { maxAttempts: 3 });
+      const job = (await claimJobWithCapabilities(pool, "w", ["finding-feedback-reconciliation"]))!;
+      expect(job.attempts).toBe(1);
+      const before = Date.now();
+      expect(await failJob(pool, job, "API rate limit exceeded", options)).toBe("retried");
+      const row = (await pool.query("SELECT status, attempts, run_after FROM jobs")).rows[0];
+      expect(row).toMatchObject({ status: "queued", attempts });
+      const earliest = "retryAt" in options && options.retryAt
+        ? Math.max(before, options.retryAt.getTime())
+        : before;
+      expect(new Date(row.run_after).getTime()).toBeGreaterThanOrEqual(earliest);
+    }
+  });
+
   test("failJob atomically enqueues its terminal follow-up", async () => {
     const payload = {
       installationId: 42,

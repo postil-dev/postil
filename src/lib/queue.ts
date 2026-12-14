@@ -1430,6 +1430,8 @@ export async function failJob(
   opts: {
     permanent?: boolean;
     retryAt?: Date;
+    /** Refund this attempt while waiting for a future `retryAt`. */
+    preserveAttempts?: boolean;
     failureFollowup?: {
       kind: "respond-failure-comment";
       payload: Record<string, unknown>;
@@ -1454,6 +1456,8 @@ async function failJobWithoutReceipt(
     const spreadMs = (Math.imul(Number(job.id), 0x9e3779b1) >>> 0) % 1001;
     retryAt.setTime(Math.min(8_640_000_000_000_000, retryAt.getTime() + spreadMs));
   }
+  // A wait for an upstream reset is not a handled attempt.
+  const preserveAttempt = opts.preserveAttempts === true && retryAt !== null && retryAt.getTime() > Date.now();
   const delay = backoffMs(job.attempts);
   return withFeedbackControl(pool, async (client, enabled) => {
   if (!opts.permanent && job.attempts < job.maxAttempts) {
@@ -1468,7 +1472,8 @@ async function failJobWithoutReceipt(
     const res = await client.query<{ outcome: "coalesced" | "retried" | "failed" | "lost" }>(
       `WITH transitioned AS (
          UPDATE jobs
-            SET status = CASE
+            SET attempts = CASE WHEN $8::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,
+                status = CASE
                   WHEN kind IN ('review', 'review-feedback') AND NOT payload ? 'recoveryReviewId'
                        AND jsonb_typeof(payload -> $5) = 'object'
                        AND (NOT ((payload -> $5) ? 'reviewFeedback') OR $6::boolean)
@@ -1503,7 +1508,7 @@ async function failJobWithoutReceipt(
          WHEN EXISTS (SELECT 1 FROM transitioned WHERE status = 'failed') THEN 'failed'
          ELSE 'lost'
        END AS outcome`,
-      [job.id, redactedError, String(delay), job.lockedBy, COALESCED_REVIEW_PAYLOAD_KEY, enabled, retryAt],
+      [job.id, redactedError, String(delay), job.lockedBy, COALESCED_REVIEW_PAYLOAD_KEY, enabled, retryAt, preserveAttempt],
     );
     return res.rows[0]?.outcome ?? "lost";
   }

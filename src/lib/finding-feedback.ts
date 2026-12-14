@@ -22,6 +22,7 @@ const MISSING_COMMENT_RECONCILIATION_INTERVAL_MS = 30 * 24 * 60 * 60 * 1_000;
 const RECONCILIATION_DEADLINE_MS = 45_000;
 const MAX_UNIQUE_REACTION_ACTORS = 24;
 const MAX_CONCURRENT_ADMIN_VERIFICATIONS = 6;
+const SCHEDULER_LOCK_KEY = "postil:finding-feedback-reconciliation-schedule";
 
 export const GITHUB_REACTION_CONTENTS = [
   "+1",
@@ -159,56 +160,78 @@ export async function insertGithubFindingFeedbackReaction(
   return rows.length > 0;
 }
 
-/** Queue at most 200 due, recent published comments without touching review lifecycle state. */
+/**
+ * Queue at most 200 due, recent published comments without touching review lifecycle state.
+ *
+ * One scheduler runs at a time. The queued-job check below reads the statement
+ * snapshot, and the publication row lock is taken after that snapshot, so a
+ * second scheduler whose statement overlaps the first would see no queued job
+ * for a row the first had just locked and queued it twice. The transaction
+ * advisory lock makes each scheduler's statement start after the previous one
+ * committed.
+ */
 export async function scheduleFindingFeedbackReconciliationJobs(
-  pool: Pick<Pool, "query">,
+  pool: Pick<Pool, "connect">,
   now = new Date(),
   requiredSuccessfulAt?: Date,
 ): Promise<number> {
   const recentCutoff = new Date(now.getTime() - RECENT_PUBLICATION_WINDOW_MS);
-  const result = await pool.query<{ id: string }>(
-    `WITH due AS MATERIALIZED (
-       SELECT publication.id
-         FROM finding_publications publication
-         JOIN reviews review ON review.id = publication.review_id
-         LEFT JOIN finding_feedback_reconciliations reconciliation
-           ON reconciliation.finding_publication_id = publication.id
-        WHERE publication.github_comment_id IS NOT NULL
-          AND publication.current_state <> 'deleted'
-          AND review.status = 'completed'
-          AND review.finished_at >= $1
-          AND (
-            COALESCE(reconciliation.next_reconcile_at, $2::timestamptz) <= $2::timestamptz
-            OR (
-              reconciliation.last_error IS NULL
-              AND $3::timestamptz IS NOT NULL
-              AND (reconciliation.last_successful_at IS NULL
-                OR reconciliation.last_successful_at < $3::timestamptz)
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      SCHEDULER_LOCK_KEY,
+    ]);
+    const result = await client.query<{ id: string }>(
+      `WITH due AS MATERIALIZED (
+         SELECT publication.id
+           FROM finding_publications publication
+           JOIN reviews review ON review.id = publication.review_id
+           LEFT JOIN finding_feedback_reconciliations reconciliation
+             ON reconciliation.finding_publication_id = publication.id
+          WHERE publication.github_comment_id IS NOT NULL
+            AND publication.current_state <> 'deleted'
+            AND review.status = 'completed'
+            AND review.finished_at >= $1
+            AND (
+              COALESCE(reconciliation.next_reconcile_at, $2::timestamptz) <= $2::timestamptz
+              OR (
+                reconciliation.last_error IS NULL
+                AND $3::timestamptz IS NOT NULL
+                AND (reconciliation.last_successful_at IS NULL
+                  OR reconciliation.last_successful_at < $3::timestamptz)
+              )
             )
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM jobs
-             WHERE kind = 'finding-feedback-reconciliation'
-               AND status IN ('queued', 'running')
-               AND payload->>'findingPublicationId' = publication.id::text
-          )
-        ORDER BY COALESCE(reconciliation.next_reconcile_at, review.finished_at), publication.id
-        FOR UPDATE OF publication SKIP LOCKED
-        LIMIT ${MAX_RECONCILIATIONS_PER_RUN}
-     ), state AS (
-       INSERT INTO finding_feedback_reconciliations (finding_publication_id, next_reconcile_at)
-       SELECT id, $2::timestamptz FROM due
-       ON CONFLICT (finding_publication_id) DO NOTHING
-     )
-     INSERT INTO jobs (kind, payload, status, run_after, max_attempts)
-     SELECT 'finding-feedback-reconciliation',
-            jsonb_build_object('findingPublicationId', id),
-            'queued', $2::timestamptz, 5
-       FROM due
-     RETURNING id`,
-    [recentCutoff, now, requiredSuccessfulAt ?? null],
-  );
-  return result.rowCount ?? 0;
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs
+               WHERE kind = 'finding-feedback-reconciliation'
+                 AND status IN ('queued', 'running')
+                 AND payload->>'findingPublicationId' = publication.id::text
+            )
+          ORDER BY COALESCE(reconciliation.next_reconcile_at, review.finished_at), publication.id
+          FOR UPDATE OF publication SKIP LOCKED
+          LIMIT ${MAX_RECONCILIATIONS_PER_RUN}
+       ), state AS (
+         INSERT INTO finding_feedback_reconciliations (finding_publication_id, next_reconcile_at)
+         SELECT id, $2::timestamptz FROM due
+         ON CONFLICT (finding_publication_id) DO NOTHING
+       )
+       INSERT INTO jobs (kind, payload, status, run_after, max_attempts)
+       SELECT 'finding-feedback-reconciliation',
+              jsonb_build_object('findingPublicationId', id),
+              'queued', $2::timestamptz, 5
+         FROM due
+       RETURNING id`,
+        [recentCutoff, now, requiredSuccessfulAt ?? null],
+      );
+    await client.query("COMMIT");
+    return result.rowCount ?? 0;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 /** True once every in-window, non-deleted publication was observed after a cutoff. */
