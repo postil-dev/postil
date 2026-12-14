@@ -142,7 +142,7 @@ function reconciliationRateLimitDeadline(
   error: unknown,
 ): Date | undefined {
   if (
-    kind !== "finding-feedback-reconciliation" ||
+    (kind !== "finding-feedback-reconciliation" && kind !== REVIEW_FEEDBACK_RECONCILIATION_JOB_KIND) ||
     !(error instanceof GitHubHttpError) ||
     !error.retryAt ||
     !Number.isFinite(error.retryAt.getTime())

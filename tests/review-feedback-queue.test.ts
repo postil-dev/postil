@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReviewJobPayload } from "@/lib/queue";
 import { enableDiagnosticConsent } from "@/lib/diagnostic-archive";
+import { GitHubHttpError } from "@/lib/github/checks";
 import { createEphemeralDatabase, type EphemeralDatabase } from "./ephemeral-database";
 
 const describeDb = process.env.POSTIL_TEST_DATABASE_URL ? describe : describe.skip;
@@ -17,6 +18,7 @@ const baseSha = "b".repeat(40);
 let reply = "The documented deployment sequence includes a restore after initial installation.";
 let updatedAt = "2026-09-01T12:00:00Z";
 let authority: "authorized" | "denied" | "unavailable" = "authorized";
+let authorityRateLimit: { status: number; retryAt: Date } | undefined;
 let rejectContextRead = false;
 let contextSignal: AbortSignal | undefined;
 const rootId = 4_000_000_010;
@@ -24,7 +26,9 @@ const realAuth = await import("@/lib/github/app-auth");
 mock.module("@/lib/github/app-auth", () => ({ ...realAuth, getInstallationToken: async () => crypto.randomUUID() }));
 const realActor = await import("@/lib/github/approval-actor");
 mock.module("@/lib/github/approval-actor", () => ({ ...realActor,
-  verifyLiveGithubAdmin: async (_review: unknown, actor: { id: number }) => ({ outcome: actor.id === 51 ? authority : "denied" }),
+  verifyLiveGithubAdmin: async (_review: unknown, actor: { id: number }) => authority === "unavailable" && actor.id === 51 && authorityRateLimit
+    ? { outcome: "unavailable", rateLimit: authorityRateLimit }
+    : { outcome: actor.id === 51 ? authority : "denied" },
 }));
 const realChecks = await import("@/lib/github/checks");
 mock.module("@/lib/github/checks", () => ({ ...realChecks,
@@ -277,6 +281,34 @@ describeDb("durable review feedback admission", () => {
     authority = "unavailable";
     await expect(admitReviewFeedbackEvent(event, pool)).rejects.toThrow("authority is unavailable");
     authority = "authorized";
+  });
+
+  test("a rate-limited authority lookup surfaces the reset time without admitting feedback", async () => {
+    const pool = database.pool;
+    const originalMode = (await pool.query("SELECT mode FROM review_feedback_control WHERE id = 1")).rows[0].mode;
+    await pool.query("UPDATE review_feedback_control SET mode = 'enabled' WHERE id = 1");
+    const admitted = async () => (await pool.query(
+      "SELECT count(*)::int AS n FROM jobs WHERE kind IN ('review', 'review-feedback') AND payload->>'prNumber' = '17' AND status IN ('queued', 'running')")).rows[0].n;
+    const before = await admitted();
+    authority = "unavailable";
+    try {
+      const retryAt = new Date(Date.now() + 600_000);
+      authorityRateLimit = { status: 403, retryAt };
+      let thrown: unknown;
+      try { await reconcileReviewFeedback(identity, pool); } catch (error) { thrown = error; }
+      expect(thrown).toBeInstanceOf(GitHubHttpError);
+      expect((thrown as GitHubHttpError).retryAt).toEqual(retryAt);
+      expect((thrown as GitHubHttpError).status).toBe(403);
+      expect(await admitted()).toBe(before);
+
+      authorityRateLimit = undefined;
+      await expect(reconcileReviewFeedback(identity, pool)).rejects.toThrow("review feedback actor authority is unavailable");
+      expect(await admitted()).toBe(before);
+    } finally {
+      authorityRateLimit = undefined;
+      authority = "authorized";
+      await pool.query("UPDATE review_feedback_control SET mode = $1 WHERE id = 1", [originalMode]);
+    }
   });
 
   test("generic watchdog recovery retains an interrupted polling job and its retry budget", async () => {

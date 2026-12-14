@@ -25,7 +25,7 @@ mock.module("@/lib/github/app-auth", () => ({
   apiBase: () => "https://api.github.test",
 }));
 
-const { loadLiveApprovalActor } = await import("@/lib/github/approval-actor");
+const { loadLiveApprovalActor, verifyLiveGithubAdmin } = await import("@/lib/github/approval-actor");
 
 beforeEach(() => {
   organizationGithubId = 2001;
@@ -158,6 +158,46 @@ describe("live approval actor", () => {
     expect(fetchCount).toBe(0);
     expect(identityWrites).toEqual([{ githubId: 501, login: "admin" }]);
     expect(cachedMemberships).toEqual(before);
+  });
+
+  test("a rate-limited membership lookup reports unavailable with its reset time", async () => {
+    const reset = Math.floor(Date.now() / 1000) + 600;
+    globalThis.fetch = testFetch(async () => new Response("API rate limit exceeded", { status: 403, headers: {
+      "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset),
+    } }));
+
+    expect(await verifyLiveGithubAdmin(
+      { orgId: 7, installationAccountType: "Organization" },
+      { id: 501, login: "admin" },
+      "octo/repository",
+      "installation-token",
+    )).toEqual({ outcome: "unavailable", rateLimit: { status: 403, retryAt: new Date(reset * 1000 + 1000) } });
+    expect(fetchCount).toBe(1);
+    expect(identityWrites).toEqual([]);
+  });
+
+  test("a membership lookup that fails for another reason reports unavailable without a reset time", async () => {
+    globalThis.fetch = testFetch(async () => new Response("upstream error", { status: 503 }));
+
+    expect(await verifyLiveGithubAdmin(
+      { orgId: 7, installationAccountType: "Organization" },
+      { id: 501, login: "admin" },
+      "octo/repository",
+      "installation-token",
+    )).toEqual({ outcome: "unavailable" });
+  });
+
+  test("a rate limit without a usable reset time still reports unavailable", async () => {
+    globalThis.fetch = testFetch(async () => new Response(null, { status: 403 }));
+
+    const result = await verifyLiveGithubAdmin(
+      { orgId: 7, installationAccountType: "Organization" },
+      { id: 501, login: "admin" },
+      "octo/repository",
+      "installation-token",
+    );
+    expect(result.outcome).toBe("unavailable");
+    expect(identityWrites).toEqual([]);
   });
 });
 
