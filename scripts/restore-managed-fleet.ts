@@ -234,7 +234,21 @@ async function download(adapter: Adapter, runId: number, number: number): Promis
   if (found.length !== 1 || found[0].expired || found[0].workflow_run?.id !== runId)
     fail("artifact provenance is ambiguous");
   const directory = mkdtempSync(join(adapter.temporaryDirectory, "postil-recovery-"));
-  await adapter.command(["gh", "run", "download", String(runId), "--repo", repository, "--name", name, "--dir", directory], 60_000);
+  // A freshly uploaded artifact can answer 404 for a short while before GitHub
+  // serves it; retry the read-back within a bounded window instead of failing
+  // the deploy while the archive is still propagating.
+  const argv = ["gh", "run", "download", String(runId), "--repo", repository, "--name", name, "--dir", directory];
+  for (let retry = 0; ; retry++) {
+    try {
+      await adapter.command(argv, 60_000);
+      break;
+    } catch (error) {
+      const diagnostic = error instanceof Error ? error.message : "";
+      const transient = /GitHub artifact download failed \((not-found|unknown|service-or-network)\)$/.test(diagnostic);
+      if (!transient || retry >= 7) throw error;
+      await adapter.pause(Math.min(2_000 * 2 ** retry, 15_000));
+    }
+  }
   const manifest = validateManifest(json(readFileSync(join(directory, "manifest.json"), "utf8")));
   if (manifest.runId !== runId || manifest.attempt !== number || found[0].workflow_run.head_sha !== manifest.workflowHead)
     fail("artifact run or attempt binding is invalid");

@@ -33,6 +33,7 @@ type State = { machines: ReturnType<typeof source>; secrets: typeof secrets; man
   unreadyWorkers?: string[]; unreadyAfterUpdate?: string[];
   statuses?: string[]; status?: string; interruptAfterEffect?: boolean; driftAfterEffect?: boolean;
   transitionPending?: boolean; artifactMissing?: boolean; artifactHead?: string; duplicateArtifact?: boolean;
+  artifactDownloadFailures?: number;
   historicalAttempt?: number; historicalRepository?: string; expiredArtifact?: boolean; incompleteArtifacts?: boolean;
   historyMissing?: boolean };
 function fake(state: State): Adapter {
@@ -74,6 +75,10 @@ function fake(state: State): Adapter {
       throw Error(`unexpected GitHub command ${path}`);
     }
     if (argv[0] === "gh" && argv[1] === "run" && argv[2] === "download") {
+      if ((state.artifactDownloadFailures ?? 0) > 0) {
+        state.artifactDownloadFailures = (state.artifactDownloadFailures ?? 0) - 1;
+        throw new Error("Managed fleet recovery: GitHub artifact download failed (not-found)");
+      }
       const id = Number(argv[3]), name = argv[argv.indexOf("--name") + 1];
       const m = [state.manifest, state.newer].find(item => item?.runId === id &&
         name === `postil-fleet-recovery-${item.runId}-${item.attempt}`);
@@ -365,6 +370,13 @@ describe("durable managed fleet recovery", () => {
     changed(state, ["a0"]);
     await expect(restore(fake(state), manifest, independent)).resolves.toBe("superseded");
     expect(state.calls).not.toContain("flyctl machine update");
+  });
+
+  test("transient artifact download failures are retried for the manifest read-back", async () => {
+    const { machines, manifest } = fixture();
+    const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [], artifactDownloadFailures: 2 };
+    await expect(authenticate(fake(state), manifest, same)).resolves.toBe("owner");
+    expect(state.calls.filter(call => call.startsWith("gh run download"))).toHaveLength(3);
   });
 
   test("same-job caller owns an in-progress attempt; independent caller requires completion", async () => {

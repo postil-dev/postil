@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import type { QueryConfig, QueryResultRow } from "pg";
 
 import { getPool } from "@/lib/db";
 import { optionalEnv } from "@/lib/env";
@@ -21,7 +22,13 @@ const REVIEW_INCIDENT_CATEGORIES = [
   "invalid_output",
   "failed_job",
 ] as const;
-const DATABASE_METRICS_TIMEOUT_MS = 2_000;
+const DATABASE_REACHABILITY_TIMEOUT_MS = 2_000;
+const DATABASE_METRICS_TIMEOUT_MS = 10_000;
+const DATABASE_METRICS_QUERY_TIMEOUT_MS = 5_000;
+// Production runs POSTIL_DB_POOL_MAX=2. Keeping the fan-out at that size avoids
+// filling pg-pool's pending checkout queue, where each waiter is subject to the
+// pool's 2s connectionTimeoutMillis.
+const DATABASE_METRICS_QUERY_CONCURRENCY = 2;
 
 interface DatabaseMetrics {
   databaseSizeBytes: number;
@@ -92,9 +99,23 @@ export async function GET(request: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
+  const slots = createQuerySlots();
   const [databaseProbe, dbMetrics] = await Promise.all([
-    databaseResultOrNull(() => getPool().query("SELECT 1")),
-    databaseResultOrNull(collectDatabaseMetrics),
+    databaseResultOrNull(
+      async () => {
+        const release = await slots.acquire();
+        try {
+          return await getPool().query("SELECT 1");
+        } finally {
+          release();
+        }
+      },
+      DATABASE_REACHABILITY_TIMEOUT_MS,
+    ),
+    databaseResultOrNull(
+      () => collectDatabaseMetrics(slots),
+      DATABASE_METRICS_TIMEOUT_MS,
+    ),
   ]);
 
   const lines: string[] = [
@@ -324,13 +345,16 @@ function metricsToken(): string | undefined {
   return optionalEnv("METRICS_TOKEN") ?? optionalEnv("METRICS_API_KEY");
 }
 
-async function databaseResultOrNull<T>(operation: () => Promise<T>): Promise<T | null> {
+async function databaseResultOrNull<T>(
+  operation: () => Promise<T>,
+  timeoutMs: number,
+): Promise<T | null> {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       operation().catch(() => null),
       new Promise<null>((resolve) => {
-        timeout = setTimeout(() => resolve(null), DATABASE_METRICS_TIMEOUT_MS);
+        timeout = setTimeout(() => resolve(null), timeoutMs);
       }),
     ]);
   } catch {
@@ -340,8 +364,59 @@ async function databaseResultOrNull<T>(operation: () => Promise<T>): Promise<T |
   }
 }
 
-async function collectDatabaseMetrics(): Promise<DatabaseMetrics> {
+function createQuerySlots(limit = DATABASE_METRICS_QUERY_CONCURRENCY) {
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return {
+    async acquire(): Promise<() => void> {
+      while (active >= limit) {
+        await new Promise<void>((resolve) => waiters.push(resolve));
+      }
+      active += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        active -= 1;
+        waiters.shift()?.();
+      };
+    },
+  };
+}
+
+function boundedMetricsQuery(
+  pool: ReturnType<typeof getPool>,
+  slots: ReturnType<typeof createQuerySlots>,
+) {
+  let failed = false;
+  let failure: unknown;
+
+  return async <T extends QueryResultRow>(text: string) => {
+    if (failed) throw failure;
+    const release = await slots.acquire();
+    try {
+      if (failed) throw failure;
+      return await pool.query<T>({
+        text,
+        query_timeout: DATABASE_METRICS_QUERY_TIMEOUT_MS,
+      } as QueryConfig);
+    } catch (error) {
+      if (!failed) {
+        failed = true;
+        failure = error;
+      }
+      throw error;
+    } finally {
+      release();
+    }
+  };
+}
+
+async function collectDatabaseMetrics(
+  slots: ReturnType<typeof createQuerySlots> = createQuerySlots(),
+): Promise<DatabaseMetrics> {
   const pool = getPool();
+  const query = boundedMetricsQuery(pool, slots);
   const [
     overview,
     reviewsByStatus,
@@ -357,7 +432,7 @@ async function collectDatabaseMetrics(): Promise<DatabaseMetrics> {
     reviewIncidents30m,
     monitorCheckFailures24h,
   ] = await Promise.all([
-    pool.query<{
+    query<{
       database_size_bytes: string;
       active_sessions: string;
       private_monitor_heartbeat_age_seconds: string;
@@ -467,50 +542,50 @@ async function collectDatabaseMetrics(): Promise<DatabaseMetrics> {
             AND run_after >= now() - interval '30 minutes') AS check_run_cleanup_failures_30m,
         (SELECT count(*)::text FROM reviews WHERE status = 'failed' AND error_message LIKE 'watchdog:%') AS watchdog_kills
     `),
-    pool.query<{ status: string; count: string }>(`
+    query<{ status: string; count: string }>(`
       SELECT status::text, count(*)::text AS count
       FROM reviews
       GROUP BY status
     `),
-    pool.query<{ status: string; count: string }>(`
+    query<{ status: string; count: string }>(`
       SELECT status::text, count(*)::text AS count
       FROM reviews
       WHERE queued_at >= now() - interval '24 hours'
       GROUP BY status
     `),
-    pool.query<{ completed: string; silent: string }>(`
+    query<{ completed: string; silent: string }>(`
       SELECT
         count(*) FILTER (WHERE status = 'completed')::text AS completed,
         count(*) FILTER (WHERE status = 'completed' AND silent)::text AS silent
       FROM reviews
     `),
-    pool.query<{ event: string; count: string }>(`
+    query<{ event: string; count: string }>(`
       SELECT event, count(*)::text AS count
       FROM webhook_deliveries
       WHERE received_at >= now() - interval '24 hours'
       GROUP BY event
       ORDER BY event
     `),
-    pool.query<{ kind: string; status: string; count: string }>(`
+    query<{ kind: string; status: string; count: string }>(`
       SELECT kind, status::text, count(*)::text AS count
       FROM jobs
       GROUP BY kind, status
       ORDER BY kind, status
     `),
-    pool.query<{ event: string; status: string; count: string }>(`
+    query<{ event: string; status: string; count: string }>(`
       SELECT event, status, count(*)::text AS count
       FROM operator_alert_deliveries
       GROUP BY event, status
       ORDER BY event, status
     `),
-    pool.query<{ status: string; count: string }>(`
+    query<{ status: string; count: string }>(`
       SELECT COALESCE(oe.status, 'none') AS status, count(*)::text AS count
       FROM organizations o
       LEFT JOIN organization_entitlements oe ON oe.org_id = o.id
       GROUP BY COALESCE(oe.status, 'none')
       ORDER BY status
     `),
-    pool.query<{ status: string; age_seconds: string | null }>(`
+    query<{ status: string; age_seconds: string | null }>(`
       SELECT
         status::text,
         EXTRACT(EPOCH FROM now() - MIN(
@@ -524,12 +599,12 @@ async function collectDatabaseMetrics(): Promise<DatabaseMetrics> {
          OR (status = 'queued' AND run_after <= now())
       GROUP BY status
     `),
-    pool.query<{ age_seconds: string | null }>(`
+    query<{ age_seconds: string | null }>(`
       SELECT EXTRACT(EPOCH FROM now() - MIN(started_at))::int::text AS age_seconds
       FROM reviews
       WHERE status = 'running'
     `),
-    pool.query<{
+    query<{
       model: string;
       prompt_tokens: string;
       completion_tokens: string;
@@ -542,7 +617,7 @@ async function collectDatabaseMetrics(): Promise<DatabaseMetrics> {
       GROUP BY COALESCE(NULLIF(model_used, ''), 'unknown')
       ORDER BY model
     `),
-    pool.query<{
+    query<{
       operational_failure: string;
       scorer_failure: string;
       scorer_fallback: string;
@@ -618,7 +693,7 @@ async function collectDatabaseMetrics(): Promise<DatabaseMetrics> {
            -- time because failed jobs no longer use it for scheduling.
            AND run_after >= now() - interval '30 minutes') AS failed_job
     `),
-    pool.query<{ key: string; recovered: boolean; count: string }>(`
+    query<{ key: string; recovered: boolean; count: string }>(`
       SELECT key, recovered, count(*)::text AS count
         FROM private_monitor_check_failures
        WHERE observed_at >= now() - interval '24 hours'
