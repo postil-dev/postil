@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { Pool } from "pg";
 
+import { GitHubHttpError } from "@/lib/github/checks";
 import { readGitHubReviewFeedback } from "@/lib/github/publication-threads";
 import { admitReviewFeedbackEvent, reviewFeedbackDigest, serializeReviewFeedback, type ReviewFeedbackContext } from "@/lib/review-feedback";
 import { normalizeReviewTriggerContext } from "@/lib/review-trigger";
@@ -370,6 +371,47 @@ describe("bounded review feedback context", () => {
     globalThis.fetch = (async () => response()) as unknown as typeof fetch;
     await expect(readGitHubReviewFeedback(crypto.randomUUID(), { id: 72, fullName: "octo/repository" },
       17, new Set([rootCommentId]))).rejects.toThrow("expected pull request");
+  });
+
+  test("a rate-limited thread read carries the reset time GitHub reported", async () => {
+    const reset = Math.floor(Date.now() / 1000) + 600;
+    for (const { status, headers, earliest, latest } of [
+      { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) },
+        earliest: reset * 1000 + 1_000, latest: reset * 1000 + 1_000 },
+      { status: 429, headers: { "retry-after": "60" },
+        earliest: Date.now() + 61_000, latest: Date.now() + 66_000 },
+    ]) {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls += 1;
+        return new Response("rate limited", { status, headers });
+      }) as unknown as typeof fetch;
+      let thrown: unknown;
+      try {
+        await readGitHubReviewFeedback(crypto.randomUUID(), { id: 71, fullName: "octo/repository" },
+          17, new Set([rootCommentId]));
+      } catch (error) { thrown = error; }
+      expect(thrown).toBeInstanceOf(GitHubHttpError);
+      expect((thrown as GitHubHttpError).status).toBe(status);
+      const retryAt = (thrown as GitHubHttpError).retryAt?.getTime() ?? 0;
+      expect(retryAt).toBeGreaterThanOrEqual(earliest);
+      expect(retryAt).toBeLessThanOrEqual(latest);
+      expect((thrown as GitHubHttpError).message).toContain("rate limited until");
+      expect(calls).toBe(1);
+    }
+  });
+
+  test("a thread read that fails for another reason keeps its plain error", async () => {
+    for (const [status, headers] of [[503, {}], [404, {}], [403, {}]] as const) {
+      globalThis.fetch = (async () => new Response(null, { status, headers })) as unknown as typeof fetch;
+      let thrown: unknown;
+      try {
+        await readGitHubReviewFeedback(crypto.randomUUID(), { id: 71, fullName: "octo/repository" },
+          17, new Set([rootCommentId]));
+      } catch (error) { thrown = error; }
+      expect(thrown).not.toBeInstanceOf(GitHubHttpError);
+      expect((thrown as Error).message).toBe(`review feedback read failed with HTTP ${status}`);
+    }
   });
 
   test("cancels an oversized body while streaming", async () => {
