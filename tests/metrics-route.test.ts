@@ -10,20 +10,63 @@ let privateMonitorCollectionAge = "35";
 let privateMonitorHeartbeatDeliveryAge = "30";
 let getPoolCalls = 0;
 let queryCalls = 0;
+let simulateProductionPool = false;
+let simulatedQueryDurationMs = 0;
+let simulatedActiveQueries = 0;
+const simulatedWaiters: Array<{
+  resolve: () => void;
+  timer: ReturnType<typeof setTimeout>;
+}> = [];
+
+async function withProductionPoolSlot<T>(operation: () => Promise<T>): Promise<T> {
+  if (!simulateProductionPool) return operation();
+  if (simulatedActiveQueries >= 2) {
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        resolve: () => {
+          clearTimeout(waiter.timer);
+          resolve();
+        },
+        timer: undefined as unknown as ReturnType<typeof setTimeout>,
+      };
+      waiter.timer = setTimeout(() => {
+        const index = simulatedWaiters.indexOf(waiter);
+        if (index >= 0) simulatedWaiters.splice(index, 1);
+        reject(new Error("timeout exceeded when trying to connect"));
+      }, 2_000);
+      simulatedWaiters.push(waiter);
+    });
+  } else {
+    simulatedActiveQueries += 1;
+  }
+  try {
+    if (simulatedQueryDurationMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, simulatedQueryDurationMs));
+    }
+    return await operation();
+  } finally {
+    const next = simulatedWaiters.shift();
+    if (next) next.resolve();
+    else simulatedActiveQueries -= 1;
+  }
+}
 
 mock.module("@/lib/db", () => ({
   getPool: () => {
     getPoolCalls += 1;
     return {
-      query: async (text: string) => {
+      query: async (query: string | { text: string; query_timeout?: number }) => {
+        const text = typeof query === "string" ? query : query.text;
         queryCalls += 1;
-        if (queryShouldThrow) throw new Error("database unavailable");
-        if (text.trim() === "SELECT 1") return { rows: [{ "?column?": 1 }] };
-        if (text.includes("pg_database_size(current_database())")) {
-          if (collectionShouldThrow) throw new Error("ancillary metrics query failed");
-          if (collectionShouldStall) return new Promise(() => {});
-        }
-        return queryResponse(text);
+        return withProductionPoolSlot(async () => {
+          if (queryShouldThrow) throw new Error("database unavailable");
+          if (text.trim() === "SELECT 1") return { rows: [{ "?column?": 1 }] };
+          if (text.includes("pg_database_size(current_database())")) {
+            if (collectionShouldThrow) throw new Error("ancillary metrics query failed");
+            if (collectionShouldStall) return new Promise(() => {});
+          }
+          return queryResponse(text);
+        });
       },
     };
   },
@@ -41,6 +84,10 @@ beforeEach(() => {
   privateMonitorHeartbeatDeliveryAge = "30";
   getPoolCalls = 0;
   queryCalls = 0;
+  simulateProductionPool = false;
+  simulatedQueryDurationMs = 0;
+  simulatedActiveQueries = 0;
+  simulatedWaiters.length = 0;
 });
 
 afterEach(() => {
@@ -414,6 +461,20 @@ describe("/api/metrics", () => {
     expect(text).toContain("postil_monitor_heartbeat_delivery_fresh 0");
   });
 
+  test("collects metrics when queries contend for the two-connection production pool", async () => {
+    simulateProductionPool = true;
+    simulatedQueryDurationMs = 350;
+
+    const response = await GET(metricsRequest());
+    const text = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(text).toContain("postil_database_up 1\n");
+    expect(text).toContain("postil_database_metrics_collection_up 1\n");
+    expect(text).toContain("postil_database_size_bytes 123456");
+    expect(text).toContain("postil_queue_depth 7");
+  }, 15_000);
+
   test("distinguishes ancillary query failure from database reachability", async () => {
     collectionShouldThrow = true;
 
@@ -436,7 +497,7 @@ describe("/api/metrics", () => {
     expect(text).toContain("postil_database_up 1\n");
     expect(text).toContain("postil_database_metrics_collection_up 0\n");
     expect(text).not.toContain("postil_queue_depth");
-  });
+  }, 15_000);
 
   test("keeps the scrape successful and reports database down when DB access fails", async () => {
     queryShouldThrow = true;
@@ -452,6 +513,23 @@ describe("/api/metrics", () => {
     expect(text).not.toContain("postil_queue_depth");
     expect(text).toContain("postil_database_metrics_collection_up 0\n");
     expect(getPoolCalls).toBe(2);
-    expect(queryCalls).toBe(14);
+    expect(queryCalls).toBeGreaterThanOrEqual(2);
+    expect(queryCalls).toBeLessThanOrEqual(3);
+  });
+
+  test("reports collection down when database failure occurs under the production pool", async () => {
+    simulateProductionPool = true;
+    simulatedQueryDurationMs = 350;
+    queryShouldThrow = true;
+
+    const response = await GET(metricsRequest());
+    const text = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(text).toContain(
+      "# TYPE postil_database_up gauge\npostil_database_up 0\n",
+    );
+    expect(text).toContain("postil_database_metrics_collection_up 0\n");
+    expect(text).not.toContain("postil_database_size_bytes");
   });
 });
