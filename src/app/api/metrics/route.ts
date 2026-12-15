@@ -99,12 +99,23 @@ export async function GET(request: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
+  const slots = createQuerySlots();
   const [databaseProbe, dbMetrics] = await Promise.all([
     databaseResultOrNull(
-      () => getPool().query("SELECT 1"),
+      async () => {
+        const release = await slots.acquire();
+        try {
+          return await getPool().query("SELECT 1");
+        } finally {
+          release();
+        }
+      },
       DATABASE_REACHABILITY_TIMEOUT_MS,
     ),
-    databaseResultOrNull(collectDatabaseMetrics, DATABASE_METRICS_TIMEOUT_MS),
+    databaseResultOrNull(
+      () => collectDatabaseMetrics(slots),
+      DATABASE_METRICS_TIMEOUT_MS,
+    ),
   ]);
 
   const lines: string[] = [
@@ -353,29 +364,38 @@ async function databaseResultOrNull<T>(
   }
 }
 
-function boundedMetricsQuery(pool: ReturnType<typeof getPool>) {
+function createQuerySlots(limit = DATABASE_METRICS_QUERY_CONCURRENCY) {
   let active = 0;
+  const waiters: Array<() => void> = [];
+  return {
+    async acquire(): Promise<() => void> {
+      while (active >= limit) {
+        await new Promise<void>((resolve) => waiters.push(resolve));
+      }
+      active += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        active -= 1;
+        waiters.shift()?.();
+      };
+    },
+  };
+}
+
+function boundedMetricsQuery(
+  pool: ReturnType<typeof getPool>,
+  slots: ReturnType<typeof createQuerySlots>,
+) {
   let failed = false;
   let failure: unknown;
-  const waiters: Array<() => void> = [];
-
-  const acquire = async (): Promise<void> => {
-    if (failed) throw failure;
-    while (active >= DATABASE_METRICS_QUERY_CONCURRENCY) {
-      await new Promise<void>((resolve) => waiters.push(resolve));
-      if (failed) throw failure;
-    }
-    active += 1;
-  };
-
-  const release = (): void => {
-    active -= 1;
-    waiters.shift()?.();
-  };
 
   return async <T extends QueryResultRow>(text: string) => {
-    await acquire();
+    if (failed) throw failure;
+    const release = await slots.acquire();
     try {
+      if (failed) throw failure;
       return await pool.query<T>({
         text,
         query_timeout: DATABASE_METRICS_QUERY_TIMEOUT_MS,
@@ -385,7 +405,6 @@ function boundedMetricsQuery(pool: ReturnType<typeof getPool>) {
         failed = true;
         failure = error;
       }
-      while (waiters.length) waiters.shift()?.();
       throw error;
     } finally {
       release();
@@ -393,9 +412,11 @@ function boundedMetricsQuery(pool: ReturnType<typeof getPool>) {
   };
 }
 
-async function collectDatabaseMetrics(): Promise<DatabaseMetrics> {
+async function collectDatabaseMetrics(
+  slots: ReturnType<typeof createQuerySlots> = createQuerySlots(),
+): Promise<DatabaseMetrics> {
   const pool = getPool();
-  const query = boundedMetricsQuery(pool);
+  const query = boundedMetricsQuery(pool, slots);
   const [
     overview,
     reviewsByStatus,

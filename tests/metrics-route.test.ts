@@ -13,6 +13,7 @@ let queryCalls = 0;
 let simulateProductionPool = false;
 let simulatedQueryDurationMs = 0;
 let simulatedActiveQueries = 0;
+let simulatedPoolWaits = 0;
 const simulatedWaiters: Array<{
   resolve: () => void;
   timer: ReturnType<typeof setTimeout>;
@@ -21,6 +22,7 @@ const simulatedWaiters: Array<{
 async function withProductionPoolSlot<T>(operation: () => Promise<T>): Promise<T> {
   if (!simulateProductionPool) return operation();
   if (simulatedActiveQueries >= 2) {
+    simulatedPoolWaits += 1;
     await new Promise<void>((resolve, reject) => {
       const waiter = {
         resolve: () => {
@@ -87,6 +89,7 @@ beforeEach(() => {
   simulateProductionPool = false;
   simulatedQueryDurationMs = 0;
   simulatedActiveQueries = 0;
+  simulatedPoolWaits = 0;
   simulatedWaiters.length = 0;
 });
 
@@ -473,6 +476,9 @@ describe("/api/metrics", () => {
     expect(text).toContain("postil_database_metrics_collection_up 1\n");
     expect(text).toContain("postil_database_size_bytes 123456");
     expect(text).toContain("postil_queue_depth 7");
+    // The reachability probe shares the collector's slots, so no query ever
+    // waits in the pool's checkout queue.
+    expect(simulatedPoolWaits).toBe(0);
   }, 15_000);
 
   test("distinguishes ancillary query failure from database reachability", async () => {
