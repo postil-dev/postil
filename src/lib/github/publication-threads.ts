@@ -1,7 +1,9 @@
 import { apiBase } from "@/lib/github/app-auth";
 import { githubAppSlug } from "@/lib/github-app";
 import type { PublicationThreadObservation } from "@/lib/publication-receipt";
+import { GitHubHttpError } from "./checks";
 import { isPostilBotLogin } from "./conversation";
+import { githubResponseError, GithubRateLimitError } from "./rate-limit";
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 20;
@@ -136,7 +138,18 @@ export async function readGitHubReviewFeedback(
       }),
       signal: requestSignal,
     });
-    if (!response.ok) throw new Error(`review feedback read failed with HTTP ${response.status}`);
+    if (!response.ok) {
+      // A GitHub rate limit keeps its reset time so the reconciliation job can
+      // wait for it instead of spending attempts. Any other failure, or a
+      // limit without a reset time, stays the plain error it always was.
+      if (response.status === 403 || response.status === 429) {
+        const rateLimit = await githubResponseError("review feedback read", response.clone()).catch(() => undefined);
+        if (rateLimit instanceof GithubRateLimitError && Number.isFinite(rateLimit.retryAt.getTime())) {
+          throw new GitHubHttpError(response.status, rateLimit.message, rateLimit.retryAt);
+        }
+      }
+      throw new Error(`review feedback read failed with HTTP ${response.status}`);
+    }
     if (!response.body) throw new Error("review feedback response body is missing");
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 import { createCheckRun, GitHubHttpError } from "@/lib/github/checks";
+import { readGitHubReviewFeedback } from "@/lib/github/publication-threads";
 
 import type { Pool } from "pg";
 import { createEphemeralDatabase } from "./ephemeral-database";
@@ -1571,6 +1572,54 @@ retainedFindingFeedbackSqlTest("GitHub rate-limit finding reconciliation pipelin
 
     findingFeedbackRun = async () => { throw new Error("GitHub feedback authorization is unavailable"); };
     const job = (await sqlQueue.claimJob(db.pool, "rate-pipeline", ["finding-feedback-reconciliation"]))!;
+    expect(job.attempts).toBe(1);
+    await runClaimedJob(job, "rate-pipeline", "worker");
+    const row = (await db.pool.query("SELECT status, attempts, locked_by FROM jobs WHERE id = $1", [id])).rows[0];
+    expect(row).toEqual({ status: "queued", attempts: 1, locked_by: null });
+    expect(retriedIndefinitely).toEqual([]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlFailurePool = undefined;
+    await db.drop();
+    process.stderr.write(`Preserved pipeline test database ${db.databaseName}\n`);
+  }
+}, 60_000);
+
+const retainedReviewFeedbackSqlTest = process.env.POSTIL_TEST_DATABASE_URL && process.env.POSTIL_KEEP_TEST_DATABASE === "1" ? test : test.skip;
+retainedReviewFeedbackSqlTest("GitHub rate-limit review feedback thread read waits for the reset without spending attempts", async () => {
+  const db = await createEphemeralDatabase("rate_review_feedback");
+  const originalFetch = globalThis.fetch;
+  const reset = Math.floor(Date.now() / 1000) + 600;
+  try {
+    sqlFailurePool = db.pool;
+    const id = await sqlQueue.enqueueJob(db.pool, "review-feedback-reconciliation", { githubRepoId: 71, installationId: 81, prNumber: 17 });
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests += 1;
+      return new Response("API rate limit exceeded", { status: 403, headers: {
+        "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset),
+      } });
+    }) as unknown as typeof fetch;
+    // The real thread read classifies the response; only the job wrapper is the test double.
+    reviewFeedbackRun = async () => {
+      await readGitHubReviewFeedback(crypto.randomUUID(), { id: 71, fullName: "octo/repository" }, 17, new Set([4_000_000_001]));
+    };
+    for (const worker of ["rate-pipeline", "rate-pipeline-again"]) {
+      const job = (await sqlQueue.claimJob(db.pool, worker, ["review-feedback-reconciliation"]))!;
+      expect(job.id).toBe(id);
+      expect(job.attempts).toBe(1);
+      await runClaimedJob(job, worker, "worker");
+      const row = (await db.pool.query("SELECT status, attempts, run_after, locked_by FROM jobs WHERE id = $1", [id])).rows[0];
+      expect(row).toMatchObject({ status: "queued", attempts: 0, locked_by: null });
+      expect(row.run_after.getTime()).toBeGreaterThanOrEqual(reset * 1000 + 1000);
+      expect(row.run_after.getTime()).toBeLessThanOrEqual(reset * 1000 + 2000);
+      expect(await sqlQueue.claimJob(db.pool, "early-pipeline", ["review-feedback-reconciliation"])).toBeNull();
+      await db.pool.query("UPDATE jobs SET run_after = now() WHERE id = $1", [id]);
+    }
+    expect(requests).toBe(2);
+
+    globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
+    const job = (await sqlQueue.claimJob(db.pool, "rate-pipeline", ["review-feedback-reconciliation"]))!;
     expect(job.attempts).toBe(1);
     await runClaimedJob(job, "rate-pipeline", "worker");
     const row = (await db.pool.query("SELECT status, attempts, locked_by FROM jobs WHERE id = $1", [id])).rows[0];

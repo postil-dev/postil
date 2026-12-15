@@ -22,6 +22,15 @@ let authorityRateLimit: { status: number; retryAt: Date } | undefined;
 let rejectContextRead = false;
 let contextSignal: AbortSignal | undefined;
 const rootId = 4_000_000_010;
+const threadResponse = (async () => Response.json({ data: { repository: { databaseId: 71, nameWithOwner: "octo/repository",
+  pullRequest: { headRefOid: headSha, state: "OPEN", isDraft: false, reviewThreads: {
+    nodes: [{ isResolved: true, resolvedBy: { __typename: "User", databaseId: 51, login: "maintainer" },
+      comments: { nodes: [
+        { databaseId: String(rootId), author: { __typename: "Bot", login: "postil-dev[bot]" } },
+        { databaseId: String(rootId + 1), author: { __typename: "User", databaseId: 51, login: "maintainer" }, body: reply, updatedAt },
+        { databaseId: String(rootId + 2), author: { __typename: "Bot", login: "postil-dev[bot]" }, body: "Rechecking.", updatedAt },
+      ], pageInfo: { hasNextPage: false } } }], pageInfo: { hasNextPage: false },
+  } } } } })) as unknown as typeof fetch;
 const realAuth = await import("@/lib/github/app-auth");
 mock.module("@/lib/github/app-auth", () => ({ ...realAuth, getInstallationToken: async () => crypto.randomUUID() }));
 const realActor = await import("@/lib/github/approval-actor");
@@ -87,15 +96,7 @@ describeDb("durable review feedback admission", () => {
        source_repo_full_name, pr_number, head_sha, base_sha, status, author_github_id, author_login, finished_at)
       VALUES ($1, $2, $3, 81, 71, 'octo/repository', 17, $4, $5, 'failed', 51, 'maintainer', now())`,
     [repositoryId, orgId, installationId, headSha, baseSha]);
-    globalThis.fetch = (async () => Response.json({ data: { repository: { databaseId: 71, nameWithOwner: "octo/repository",
-      pullRequest: { headRefOid: headSha, state: "OPEN", isDraft: false, reviewThreads: {
-        nodes: [{ isResolved: true, resolvedBy: { __typename: "User", databaseId: 51, login: "maintainer" },
-          comments: { nodes: [
-            { databaseId: String(rootId), author: { __typename: "Bot", login: "postil-dev[bot]" } },
-            { databaseId: String(rootId + 1), author: { __typename: "User", databaseId: 51, login: "maintainer" }, body: reply, updatedAt },
-            { databaseId: String(rootId + 2), author: { __typename: "Bot", login: "postil-dev[bot]" }, body: "Rechecking.", updatedAt },
-          ], pageInfo: { hasNextPage: false } } }], pageInfo: { hasNextPage: false },
-      } } } } })) as unknown as typeof fetch;
+    globalThis.fetch = threadResponse;
   }, 60_000);
 
   afterAll(async () => {
@@ -307,6 +308,36 @@ describeDb("durable review feedback admission", () => {
     } finally {
       authorityRateLimit = undefined;
       authority = "authorized";
+      await pool.query("UPDATE review_feedback_control SET mode = $1 WHERE id = 1", [originalMode]);
+    }
+  });
+
+  test("a rate-limited thread read surfaces the reset time without admitting feedback", async () => {
+    const pool = database.pool;
+    const originalMode = (await pool.query("SELECT mode FROM review_feedback_control WHERE id = 1")).rows[0].mode;
+    await pool.query("UPDATE review_feedback_control SET mode = 'enabled' WHERE id = 1");
+    const admitted = async () => (await pool.query(
+      "SELECT count(*)::int AS n FROM jobs WHERE kind IN ('review', 'review-feedback') AND payload->>'prNumber' = '17' AND status IN ('queued', 'running')")).rows[0].n;
+    const before = await admitted();
+    const reset = Math.floor(Date.now() / 1000) + 600;
+    try {
+      globalThis.fetch = (async () => new Response("API rate limit exceeded", { status: 403, headers: {
+        "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset),
+      } })) as unknown as typeof fetch;
+      let thrown: unknown;
+      try { await reconcileReviewFeedback(identity, pool); } catch (error) { thrown = error; }
+      expect(thrown).toBeInstanceOf(GitHubHttpError);
+      expect(thrown).toMatchObject({ status: 403, retryAt: new Date(reset * 1000 + 1_000) });
+      expect(await admitted()).toBe(before);
+      const poll = (await pool.query(
+        "SELECT last_error FROM review_feedback_polls WHERE github_repo_id = 71 AND pr_number = 17")).rows[0];
+      expect(poll.last_error).toContain("rate limited until");
+
+      globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
+      await expect(reconcileReviewFeedback(identity, pool)).rejects.toThrow("review feedback read failed with HTTP 503");
+      expect(await admitted()).toBe(before);
+    } finally {
+      globalThis.fetch = threadResponse;
       await pool.query("UPDATE review_feedback_control SET mode = $1 WHERE id = 1", [originalMode]);
     }
   });
