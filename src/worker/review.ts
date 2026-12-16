@@ -400,7 +400,7 @@ const REQUIRED_HOSTED_PUBLICATION_FAILURE =
 // forge failure: a check-run for a snapshot that no longer exists can never
 // report completed, so it must never be handed to indefinite reconciliation.
 const PULL_REQUEST_SNAPSHOT_CHANGED =
-  /pull request snapshot changed after review/i;
+  /pull request snapshot changed|PR snapshot changed/i;
 
 /** True when the CLI declined to publish because the reviewed head moved. */
 export function publicationSkippedForChangedSnapshot(stderr: string): boolean {
