@@ -87,6 +87,14 @@ describe("publication skipped for a changed pull request snapshot", () => {
     ).toBe(true);
   });
 
+  test("recognizes a delivery skip naming the PR snapshot from the hosted CLI", () => {
+    expect(
+      publicationSkippedForChangedSnapshot(
+        "postil: error: required hosted review publication failed: GitHub review delivery skipped because the PR snapshot changed reviewed_head=edbc833c39de reviewed_target=cb379f7bc951",
+      ),
+    ).toBe(true);
+  });
+
   test("does not treat an ordinary transient publication failure as a moved head", () => {
     expect(
       publicationSkippedForChangedSnapshot(
