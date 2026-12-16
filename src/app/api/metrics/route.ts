@@ -521,7 +521,22 @@ async function collectDatabaseMetrics(
         (SELECT count(*)::text FROM reviews WHERE finished_at >= now() - interval '24 hours') AS reviews_finished_24h,
         (SELECT count(*)::text FROM webhook_deliveries WHERE received_at >= now() - interval '24 hours') AS webhook_deliveries_24h,
         (SELECT count(*)::text FROM webhook_deliveries WHERE completed_at IS NULL) AS webhook_pending,
-        (SELECT COALESCE(EXTRACT(EPOCH FROM now() - MIN(received_at)), 0)::int::text FROM webhook_deliveries WHERE completed_at IS NULL) AS oldest_webhook_pending_age_seconds,
+        (SELECT COALESCE(EXTRACT(EPOCH FROM now() - MIN(delivery.received_at)), 0)::int::text
+           FROM webhook_deliveries delivery
+          WHERE delivery.completed_at IS NULL
+            AND NOT (
+              EXISTS (
+                SELECT 1 FROM jobs job
+                 WHERE job.kind = 'webhook-dispatch'
+                   AND job.payload->>'deliveryId' = delivery.delivery_id
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM jobs job
+                 WHERE job.kind = 'webhook-dispatch'
+                   AND job.payload->>'deliveryId' = delivery.delivery_id
+                   AND job.status IN ('queued', 'running', 'done')
+              )
+            )) AS oldest_webhook_pending_age_seconds,
         (SELECT COALESCE(sum(request_attempts), 0)::text FROM github_webhook_delivery_recoveries WHERE delivered_at >= now() - interval '30 days') AS webhook_recovery_requests,
         (SELECT count(*)::text FROM github_webhook_delivery_recoveries WHERE delivered_at >= now() - interval '30 days' AND request_status_code = 202) AS webhook_recovery_accepted,
         (SELECT count(*)::text FROM github_webhook_delivery_recoveries WHERE delivered_at >= now() - interval '30 days' AND recovery_delivery_id IS NOT NULL) AS webhook_recovery_recovered,
