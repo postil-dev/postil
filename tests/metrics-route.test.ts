@@ -10,6 +10,7 @@ let privateMonitorCollectionAge = "35";
 let privateMonitorHeartbeatDeliveryAge = "30";
 let getPoolCalls = 0;
 let queryCalls = 0;
+let lastMetricsSql = "";
 let simulateProductionPool = false;
 let simulatedQueryDurationMs = 0;
 let simulatedActiveQueries = 0;
@@ -67,6 +68,7 @@ mock.module("@/lib/db", () => ({
             if (collectionShouldThrow) throw new Error("ancillary metrics query failed");
             if (collectionShouldStall) return new Promise(() => {});
           }
+          if (text.includes("pg_database_size(current_database())")) lastMetricsSql = text;
           return queryResponse(text);
         });
       },
@@ -86,6 +88,7 @@ beforeEach(() => {
   privateMonitorHeartbeatDeliveryAge = "30";
   getPoolCalls = 0;
   queryCalls = 0;
+  lastMetricsSql = "";
   simulateProductionPool = false;
   simulatedQueryDurationMs = 0;
   simulatedActiveQueries = 0;
@@ -462,6 +465,12 @@ describe("/api/metrics", () => {
       "postil_monitor_heartbeat_delivery_age_seconds 2147483647",
     );
     expect(text).toContain("postil_monitor_heartbeat_delivery_fresh 0");
+  });
+
+  test("excludes deliveries whose dispatch jobs all terminally failed from pending age", async () => {
+    await GET(metricsRequest());
+    expect(lastMetricsSql).toContain("job.status IN ('queued', 'running', 'done')");
+    expect(lastMetricsSql).toContain("job.payload->>'deliveryId' = delivery.delivery_id");
   });
 
   test("collects metrics when queries contend for the two-connection production pool", async () => {

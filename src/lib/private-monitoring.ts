@@ -978,8 +978,22 @@ export async function runDatabaseMonitoringChecks(
               AND delivery.event = 'trial_started'
               AND delivery.status = 'delivered'
          )) AS trial_alert_gaps,
-      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - MIN(received_at)), 0)::int::text
-         FROM webhook_deliveries WHERE completed_at IS NULL) AS webhook_pending_age,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - MIN(delivery.received_at)), 0)::int::text
+         FROM webhook_deliveries delivery
+        WHERE delivery.completed_at IS NULL
+          AND NOT (
+            EXISTS (
+              SELECT 1 FROM jobs job
+               WHERE job.kind = 'webhook-dispatch'
+                 AND job.payload->>'deliveryId' = delivery.delivery_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs job
+               WHERE job.kind = 'webhook-dispatch'
+                 AND job.payload->>'deliveryId' = delivery.delivery_id
+                 AND job.status IN ('queued', 'running', 'done')
+            )
+          )) AS webhook_pending_age,
       (SELECT count(*)::text FROM github_webhook_delivery_recoveries
          WHERE request_state IN ('terminal', 'exhausted')
            AND updated_at >= now() - interval '30 minutes') AS webhook_terminal,

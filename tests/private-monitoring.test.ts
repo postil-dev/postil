@@ -702,6 +702,41 @@ describeDb("failed-job notification threshold", () => {
   }, 30_000);
   afterAll(async () => { await db?.drop(); }, 30_000);
 
+  test("ignores webhook pending age from deliveries whose dispatch jobs all failed", async () => {
+    await pool.query(
+      `INSERT INTO webhook_deliveries (delivery_id, event, action, payload, received_at)
+       VALUES ('dead-delivery', 'pull_request', 'opened', '{}'::jsonb, now() - interval '2 hours')`,
+    );
+    const deadJob = await pool.query<{ id: number }>(
+      `INSERT INTO jobs (kind, payload, status, run_after, max_attempts)
+       VALUES ('webhook-dispatch', '{"deliveryId":"dead-delivery"}', 'failed', now(), 5) RETURNING id`,
+    );
+    const jobIds = [deadJob.rows[0]!.id];
+    try {
+      let check = (await runDatabaseMonitoringChecks(pool)).find(
+        (candidate) => candidate.key === "webhook-dispatch-delay",
+      );
+      expect(check).toMatchObject({ healthy: true });
+
+      await pool.query(
+        `INSERT INTO webhook_deliveries (delivery_id, event, action, payload, received_at)
+         VALUES ('live-delivery', 'pull_request', 'opened', '{}'::jsonb, now() - interval '2 hours')`,
+      );
+      const liveJob = await pool.query<{ id: number }>(
+        `INSERT INTO jobs (kind, payload, status, run_after, max_attempts)
+         VALUES ('webhook-dispatch', '{"deliveryId":"live-delivery"}', 'queued', now(), 5) RETURNING id`,
+      );
+      jobIds.push(liveJob.rows[0]!.id);
+      check = (await runDatabaseMonitoringChecks(pool)).find(
+        (candidate) => candidate.key === "webhook-dispatch-delay",
+      );
+      expect(check).toMatchObject({ healthy: false });
+    } finally {
+      await pool.query("DELETE FROM jobs WHERE id = ANY($1::int[])", [jobIds]);
+      await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id IN ('dead-delivery', 'live-delivery')");
+    }
+  });
+
   test("pages on the first recent failed job in both monitoring paths", async () => {
     const source = readFileSync(new URL("../.github/workflows/production-monitor.yml", import.meta.url), "utf8");
     const start = source.indexOf("            incident_found=0");
