@@ -469,7 +469,8 @@ describe("/api/metrics", () => {
 
   test("excludes deliveries whose dispatch jobs all terminally failed from pending age", async () => {
     await GET(metricsRequest());
-    expect(lastMetricsSql).toContain("job.status IN ('queued', 'running', 'done')");
+    expect(lastMetricsSql).toContain("job.status = 'failed'");
+    expect(lastMetricsSql).toContain("job.status IN ('queued', 'running')");
     expect(lastMetricsSql).toContain("job.payload->>'deliveryId' = delivery.delivery_id");
   });
 

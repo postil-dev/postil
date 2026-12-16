@@ -985,13 +985,14 @@ export async function runDatabaseMonitoringChecks(
             EXISTS (
               SELECT 1 FROM jobs job
                WHERE job.kind = 'webhook-dispatch'
+                 AND job.status = 'failed'
                  AND job.payload->>'deliveryId' = delivery.delivery_id
             )
             AND NOT EXISTS (
               SELECT 1 FROM jobs job
                WHERE job.kind = 'webhook-dispatch'
+                 AND job.status IN ('queued', 'running')
                  AND job.payload->>'deliveryId' = delivery.delivery_id
-                 AND job.status IN ('queued', 'running', 'done')
             )
           )) AS webhook_pending_age,
       (SELECT count(*)::text FROM github_webhook_delivery_recoveries

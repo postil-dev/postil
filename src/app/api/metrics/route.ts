@@ -528,13 +528,14 @@ async function collectDatabaseMetrics(
               EXISTS (
                 SELECT 1 FROM jobs job
                  WHERE job.kind = 'webhook-dispatch'
+                   AND job.status = 'failed'
                    AND job.payload->>'deliveryId' = delivery.delivery_id
               )
               AND NOT EXISTS (
                 SELECT 1 FROM jobs job
                  WHERE job.kind = 'webhook-dispatch'
+                   AND job.status IN ('queued', 'running')
                    AND job.payload->>'deliveryId' = delivery.delivery_id
-                   AND job.status IN ('queued', 'running', 'done')
               )
             )) AS oldest_webhook_pending_age_seconds,
         (SELECT COALESCE(sum(request_attempts), 0)::text FROM github_webhook_delivery_recoveries WHERE delivered_at >= now() - interval '30 days') AS webhook_recovery_requests,
