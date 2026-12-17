@@ -392,7 +392,7 @@ interface CliResult {
 }
 
 const REQUIRED_HOSTED_PUBLICATION_FAILURE =
-  /required hosted (?:check )?publication failed/i;
+  /required hosted (?:(?:check|review) )?publication failed/i;
 
 // The publication receipt carries no structured field for why the CLI left a
 // check-run incomplete; its stderr text is the only signal available. A moved

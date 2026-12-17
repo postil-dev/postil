@@ -49,6 +49,19 @@ describe("hosted CLI publication result", () => {
     expect(result.modelUsed).toBe("z-ai/glm-5.2");
   });
 
+  test("retains a completed envelope when strict review delivery fails", () => {
+    const result = ingestCompletedHostedReview({
+      exitCode: 2,
+      stdout: envelope,
+      stderr:
+        "postil: error: required hosted review publication failed: GitHub review post failed: 500 Internal Server Error",
+    });
+
+    expect(result.silent).toBe(true);
+    expect(result.gateFailing).toBe(false);
+    expect(result.modelUsed).toBe("z-ai/glm-5.2");
+  });
+
   test("does not accept an arbitrary exit-2 envelope", () => {
     expect(() =>
       ingestCompletedHostedReview({
