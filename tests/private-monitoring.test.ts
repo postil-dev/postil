@@ -42,7 +42,7 @@ const NOW = new Date("2026-07-19T12:00:00.000Z");
 const BUCKET = new Date("2026-07-19T12:00:00.000Z");
 
 const livePullRequest = { number: 1, draft: false, headSha: "a".repeat(40) };
-const repository = { repositoryId: 1, installationId: 1, repoFullName: "example/service" };
+const repository = { repositoryId: 1, githubRepositoryId: "900001", installationId: 1, repoFullName: "example/service" };
 const emptyPage = { pullRequests: [], nextPage: null };
 
 async function runDatabaseMonitoringChecks(
@@ -620,10 +620,10 @@ describeDb("operational review repository reconciliation", () => {
       `INSERT INTO installations (github_installation_id, account_login, account_type)
        VALUES (900040, 'monitor-heads', 'Organization') RETURNING id`,
     );
-    const repositories = await pool.query<{ id: number; full_name: string }>(
+    const repositories = await pool.query<{ id: number; full_name: string; github_id: string }>(
       `INSERT INTO repositories (installation_id, github_repo_id, full_name, enabled)
        SELECT $1, 900040000 + n, 'monitor-heads/repository-' || n, true
-         FROM generate_series(1, 11) AS n RETURNING id, full_name`,
+         FROM generate_series(1, 11) AS n RETURNING id, full_name, github_repo_id::text AS github_id`,
       [installation.rows[0]!.id],
     );
     const fixture = Array.from({ length: 118 }, (_, index) => ({
@@ -648,10 +648,11 @@ describeDb("operational review repository reconciliation", () => {
       tokens = 0;
       return (await runDatabaseMonitoringChecksWithGitHub(pool, { github: {
         getInstallationToken: async () => { tokens += 1; return crypto.randomUUID(); },
-        listOpenPullRequestHeadsPage: async (_token, repoFullName, page) => {
+        listOpenPullRequestHeadsPage: async (_token, repoFullName, page, _signal, githubRepositoryId) => {
           calls += 1;
           expect(page).toBe(1);
           const repo = repositories.rows.find((row) => row.full_name === repoFullName)!;
+          expect(githubRepositoryId).toBe(repo.github_id);
           return { nextPage: null, pullRequests: fixture.filter((row) =>
             row.repositoryId === repo.id && openNumbers.includes(row.prNumber)
           ).map((row) => ({ ...livePullRequest, number: row.prNumber })) };
