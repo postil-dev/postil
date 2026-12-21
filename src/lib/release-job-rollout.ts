@@ -492,6 +492,29 @@ const REVIEWED_ORGANIZATION_RESIDENCY_MIGRATION = {
   hash: "b3979f78a1e98025f4a9c23b191fc8fa16c9a76e51252e61e70872f1d73eff28",
 } as const;
 
+const REVIEWED_JOB_METRICS_INDEXES_MIGRATION = {
+  folderMillis: 1797882000000,
+  hash: "504d7180813a44bee87301f6c64f28f8f7323c2f27bd8aa7beeb05d8e8a5840d",
+} as const;
+
+/** Journal the index handoff after residency before the concurrent release step. */
+export async function applyReviewedJobMetricsIndexesMigration(
+  pool: Pool, sourceReleaseSha: string, releaseSha: string, protocol: string,
+  migrations: readonly ManagedReleaseMigrationIdentity[], source: string,
+  options: { dryRun?: boolean } = {},
+): Promise<boolean> {
+  checkedMigrationIdentities(migrations);
+  const predecessor = migrations.filter((migration) =>
+    migration.folderMillis < REVIEWED_JOB_METRICS_INDEXES_MIGRATION.folderMillis
+  ).sort((left, right) => right.folderMillis - left.folderMillis)[0];
+  if (predecessor?.folderMillis !== REVIEWED_ORGANIZATION_RESIDENCY_MIGRATION.folderMillis ||
+      predecessor.hash !== REVIEWED_ORGANIZATION_RESIDENCY_MIGRATION.hash) {
+    throw new Error("job metrics indexes migration requires the reviewed residency predecessor");
+  }
+  return applyExactReviewedMigration(pool, sourceReleaseSha, releaseSha, protocol,
+    migrations, source, REVIEWED_JOB_METRICS_INDEXES_MIGRATION, options);
+}
+
 /** Apply the additive organization preference after attempt receipts. */
 export async function applyReviewedOrganizationResidencyMigration(
   pool: Pool, sourceReleaseSha: string, releaseSha: string, protocol: string,

@@ -523,21 +523,16 @@ async function collectDatabaseMetrics(
         (SELECT count(*)::text FROM webhook_deliveries WHERE completed_at IS NULL) AS webhook_pending,
         (SELECT COALESCE(EXTRACT(EPOCH FROM now() - MIN(delivery.received_at)), 0)::int::text
            FROM webhook_deliveries delivery
+           CROSS JOIN LATERAL (
+             SELECT COUNT(*) FILTER (WHERE job.status = 'failed') > 0 AS failed,
+                    COUNT(*) FILTER (WHERE job.status IN ('queued', 'running')) > 0 AS active
+             FROM jobs job
+             WHERE job.kind = 'webhook-dispatch'
+               AND job.status IN ('queued', 'running', 'failed')
+               AND job.payload->>'deliveryId' = delivery.delivery_id
+           ) dispatch
           WHERE delivery.completed_at IS NULL
-            AND NOT (
-              EXISTS (
-                SELECT 1 FROM jobs job
-                 WHERE job.kind = 'webhook-dispatch'
-                   AND job.status = 'failed'
-                   AND job.payload->>'deliveryId' = delivery.delivery_id
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM jobs job
-                 WHERE job.kind = 'webhook-dispatch'
-                   AND job.status IN ('queued', 'running')
-                   AND job.payload->>'deliveryId' = delivery.delivery_id
-              )
-            )) AS oldest_webhook_pending_age_seconds,
+            AND (NOT dispatch.failed OR dispatch.active)) AS oldest_webhook_pending_age_seconds,
         (SELECT COALESCE(sum(request_attempts), 0)::text FROM github_webhook_delivery_recoveries WHERE delivered_at >= now() - interval '30 days') AS webhook_recovery_requests,
         (SELECT count(*)::text FROM github_webhook_delivery_recoveries WHERE delivered_at >= now() - interval '30 days' AND request_status_code = 202) AS webhook_recovery_accepted,
         (SELECT count(*)::text FROM github_webhook_delivery_recoveries WHERE delivered_at >= now() - interval '30 days' AND recovery_delivery_id IS NOT NULL) AS webhook_recovery_recovered,
