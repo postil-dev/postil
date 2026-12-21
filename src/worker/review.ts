@@ -408,6 +408,20 @@ export function publicationSkippedForChangedSnapshot(stderr: string): boolean {
 }
 
 /**
+ * A moved pull request head makes the CLI decline publication, and its failure
+ * envelope can still carry an operational sentinel. Supersession, not an
+ * unavailable review, owns that outcome; only genuine operational envelopes
+ * without a moved head fail the run.
+ */
+export function hostedReviewAdvisoryConclusion(
+  envelope: Pick<Envelope, "findings">,
+  snapshotChanged: boolean,
+): "success" | "failure" {
+  if (snapshotChanged) return "success";
+  return isEnvelopeOperationallyUnavailable(envelope) ? "failure" : "success";
+}
+
+/**
  * A strict hosted CLI can compute and emit a complete envelope before one of
  * GitHub's publication calls fails. Preserve that result so the worker can
  * account for the completed inference and hand the exact check identities to
@@ -1970,9 +1984,10 @@ export async function runReviewJob(
     )) {
       throw new ReviewCoverageCapacityError(ingested.envelope.reviewCoverage!.receipt!.unreviewedHunks);
     }
-    const advisoryConclusion = isEnvelopeOperationallyUnavailable(ingested.envelope)
-      ? "failure"
-      : "success";
+    const advisoryConclusion = hostedReviewAdvisoryConclusion(
+      ingested.envelope,
+      snapshotChanged,
+    );
     if (advisoryConclusion === "failure") {
       throw new OperationalError("review unavailable: provider or model output failed; see retained review diagnostics");
     }
