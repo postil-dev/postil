@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
+import type { Envelope } from "@/lib/envelope";
 import {
+  hostedReviewAdvisoryConclusion,
   ingestCompletedHostedReview,
   publicationSkippedForChangedSnapshot,
 } from "@/worker/review";
@@ -122,5 +124,19 @@ describe("publication skipped for a changed pull request snapshot", () => {
         "postil: error: invalid local configuration",
       ),
     ).toBe(false);
+  });
+});
+
+describe("hosted review advisory conclusion", () => {
+  const operationalEnvelope = {
+    findings: [{ path: ".postil/model-output" }],
+  } as Pick<Envelope, "findings">;
+
+  test("lets a moved snapshot supersede a publication failure envelope", () => {
+    expect(hostedReviewAdvisoryConclusion(operationalEnvelope, true)).toBe("success");
+  });
+
+  test("still fails an operational envelope without a moved snapshot", () => {
+    expect(hostedReviewAdvisoryConclusion(operationalEnvelope, false)).toBe("failure");
   });
 });
