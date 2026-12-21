@@ -3,9 +3,9 @@ import type { Pool, QueryConfig } from "pg";
 import { createEphemeralDatabase, type EphemeralDatabase } from "./ephemeral-database";
 import { closeDb, getPool } from "@/lib/db";
 import { enqueueReviewJobOnce } from "@/lib/queue";
-import { captureDiagnostic, diagnosticMetadata, enableDiagnosticConsent,
+import { captureDiagnostic, captureDiagnosticBestEffort, diagnosticMetadata, enableDiagnosticConsent,
   expireDiagnostics, readDiagnosticPage, revokeDiagnosticConsent, diagnosticGeneration,
-  backfillDiagnosticPage } from "@/lib/diagnostic-archive";
+  backfillDiagnosticPage, recordDiagnosticFailure } from "@/lib/diagnostic-archive";
 
 let database: EphemeralDatabase;
 let pool: Pool;
@@ -75,6 +75,11 @@ afterAll(async () => { await closeDb(); if (database) await database.drop(); });
         .rejects.toMatchObject({ code: "55P03" });
       expect(Date.now() - started).toBeLessThan(1500);
       expect((await getPool().query("SELECT 1 AS ready")).rows[0].ready).toBe(1);
+      await captureDiagnosticBestEffort({ organizationId: firstOrg, githubRepositoryId: githubRepo },
+        "thread_reply", "locked-reply", { body: "example reply" });
+      const failures = await pool.query(
+        `SELECT kind, failure_code FROM diagnostic_archive_failures WHERE organization_id=$1`, [firstOrg]);
+      expect(failures.rows).toEqual([{ kind: "thread_reply", failure_code: "database_lock_unavailable" }]);
       const blocked = await pool.query<{ count: string }>(
         `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%diagnostic_archive_artifacts%'`);
       expect(Number(blocked.rows[0]!.count)).toBe(0);
@@ -82,6 +87,14 @@ afterAll(async () => { await closeDb(); if (database) await database.drop(); });
       await archiveLocker.query("ROLLBACK");
       archiveLocker.release();
     }
+    await recordDiagnosticFailure(identity(), "review_outcome", Object.assign(new Error("example"), { code: "57014" }), pool);
+    await recordDiagnosticFailure(identity(), "review_log", new Error("example"), pool);
+    const terminalFailures = await pool.query(
+      `SELECT kind, failure_code FROM diagnostic_archive_failures WHERE review_id=$1 ORDER BY id`, [reviewId]);
+    expect(terminalFailures.rows).toEqual([
+      { kind: "review_outcome", failure_code: "database_query_canceled" },
+      { kind: "review_log", failure_code: "capture_failed" },
+    ]);
     expect(await captureDiagnostic({ ...identity(), organizationId: secondOrg }, "provider_request", "wrong", "x", pool)).toBe(false);
     expect(await captureDiagnostic({ ...identity(), githubRepositoryId: githubRepo + 1 }, "provider_request", "wrong", "x", pool)).toBe(false);
     const kinds = ["review_input", "provider_request", "provider_response", "provider_error",

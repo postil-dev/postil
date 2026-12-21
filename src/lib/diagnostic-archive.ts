@@ -104,23 +104,27 @@ export async function captureDiagnosticBestEffort(
 ): Promise<void> {
   try {
     await captureDiagnostic(identity, kind, sequence, content, pool ?? getDiagnosticPool());
-  } catch {
-    await recordDiagnosticFailure(identity, kind, pool);
+  } catch (error) {
+    await recordDiagnosticFailure(identity, kind, error, pool);
   }
 }
 
 export async function recordDiagnosticFailure(identity: DiagnosticIdentity, kind: DiagnosticKind,
-  pool?: Pick<Pool, "query">): Promise<void> {
+  error: unknown, pool?: Pick<Pool, "query">): Promise<void> {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  let failureCode = "capture_failed";
+  if (code === "55P03") failureCode = "database_lock_unavailable";
+  if (code === "57014") failureCode = "database_query_canceled";
   try {
     await (pool ?? getDiagnosticPool()).query({
       text: `INSERT INTO diagnostic_archive_failures (organization_id, review_id, kind, failure_code)
-        VALUES ($1,$2,$3,'capture_failed')`,
-      values: [identity.organizationId, identity.reviewId ?? null, kind],
+        VALUES ($1,$2,$3,$4)`,
+      values: [identity.organizationId, identity.reviewId ?? null, kind, failureCode],
       query_timeout: 1500,
     } as QueryConfig);
   } catch {
     console.error("diagnostic archive capture failed", { organizationId: identity.organizationId,
-      reviewId: identity.reviewId ?? null, kind });
+      reviewId: identity.reviewId ?? null, kind, failureCode });
   }
 }
 
