@@ -1098,8 +1098,8 @@ async function captureTerminalReviewEvidence(identity: {
     });
     await captureDiagnosticBestEffort(identity, "review_log",
       `${identity.reviewId}:terminal-logs`, { lines: logs.rows.reverse() });
-  } catch {
-    await recordDiagnosticFailure(identity, failedKind);
+  } catch (error) {
+    await recordDiagnosticFailure(identity, failedKind, error);
   }
 }
 
