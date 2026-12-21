@@ -5,7 +5,7 @@ import { closeDb, getPool } from "@/lib/db";
 import { enqueueReviewJobOnce } from "@/lib/queue";
 import { captureDiagnostic, captureDiagnosticBestEffort, diagnosticMetadata, enableDiagnosticConsent,
   expireDiagnostics, readDiagnosticPage, revokeDiagnosticConsent, diagnosticGeneration,
-  backfillDiagnosticPage, recordDiagnosticFailure } from "@/lib/diagnostic-archive";
+  backfillDiagnosticPage, captureThreadRepliesBestEffort, recordDiagnosticFailure } from "@/lib/diagnostic-archive";
 
 let database: EphemeralDatabase;
 let pool: Pool;
@@ -93,6 +93,22 @@ afterAll(async () => { await closeDb(); if (database) await database.drop(); });
         { organizationId, githubRepositoryId }, "thread_reply", "concurrent-duplicate", { body: "example reply" }, pool,
       );
       expect((await Promise.all([duplicate(), duplicate()])).sort()).toEqual([false, true]);
+
+      const sizes: number[] = [];
+      const observedPool = {
+        query: async (query: QueryConfig) => {
+          if (query.text.includes("INSERT INTO diagnostic_archive_artifacts")) sizes.push(query.values![5].length);
+          return pool.query(query);
+        },
+      } as Pick<Pool, "query">;
+      const threadReplies = Array.from({ length: 35 }, (_, index) => ({ commentId: index + 1, body: "example reply" }));
+      await captureThreadRepliesBestEffort({ organizationId, githubRepositoryId }, threadReplies, observedPool);
+      await captureThreadRepliesBestEffort({ organizationId, githubRepositoryId }, threadReplies, observedPool);
+      expect(sizes).toEqual([32, 3, 32, 3]);
+      const batch = await pool.query(`SELECT count(*)::int AS n FROM diagnostic_archive_artifacts
+        WHERE organization_id=$1 AND kind='thread_reply' AND sequence LIKE 'github:%'
+          AND generation=1 AND expires_at-captured_at=interval '90 days'`, [organizationId]);
+      expect(batch.rows[0]!.n).toBe(35);
     } finally {
       await backfill.query("ROLLBACK");
       backfill.release();
@@ -133,11 +149,14 @@ afterAll(async () => { await closeDb(); if (database) await database.drop(); });
     }
     await recordDiagnosticFailure(identity(), "review_outcome", Object.assign(new Error("example"), { code: "57014" }), pool);
     await recordDiagnosticFailure(identity(), "review_log", new Error("example"), pool);
+    await recordDiagnosticFailure(identity(), "thread_reply", new Error("timeout exceeded when trying to connect"), pool, 2);
     const terminalFailures = await pool.query(
       `SELECT kind, failure_code FROM diagnostic_archive_failures WHERE review_id=$1 ORDER BY id`, [reviewId]);
     expect(terminalFailures.rows).toEqual([
       { kind: "review_outcome", failure_code: "database_query_canceled" },
       { kind: "review_log", failure_code: "capture_failed" },
+      { kind: "thread_reply", failure_code: "database_pool_checkout_timeout" },
+      { kind: "thread_reply", failure_code: "database_pool_checkout_timeout" },
     ]);
     expect(await captureDiagnostic({ ...identity(), organizationId: secondOrg }, "provider_request", "wrong", "x", pool)).toBe(false);
     expect(await captureDiagnostic({ ...identity(), githubRepositoryId: githubRepo + 1 }, "provider_request", "wrong", "x", pool)).toBe(false);

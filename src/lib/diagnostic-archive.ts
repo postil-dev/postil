@@ -17,6 +17,7 @@ const secretField = /authorization|cookie|password|secret|token|credential|api[_
 const secretValue = /(?:Bearer\s+\S+|(?:gh[opusr]_|github_pat_|sk-|xox[baprs]-)[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)/gi;
 const addressValue = /\b(?:\d{1,3}\.){3}\d{1,3}\b|(?<![a-f0-9:])(?:[a-f0-9]{0,4}:){2,}[a-f0-9]{0,4}(?![a-f0-9:])/gi;
 const MAX_CONTENT_BYTES = 16 * 1024 * 1024;
+const REPLY_BATCH_SIZE = 32;
 
 function structured(value: unknown): unknown {
   if (typeof value === "string") {
@@ -53,13 +54,29 @@ export async function captureDiagnostic(
   content: unknown,
   pool: Pick<Pool, "query"> = getDiagnosticPool(),
 ): Promise<boolean> {
-  if (!validId(identity.organizationId) ||
-      !validId(identity.githubRepositoryId) || sequence.length > 180 || !sequence) return false;
+  const inserted = await captureDiagnosticEntries(identity, kind, [{ sequence, content }], pool);
+  return inserted === 1;
+}
+
+async function captureDiagnosticEntries(
+  identity: DiagnosticIdentity, kind: DiagnosticKind,
+  entries: readonly { sequence: string; content: unknown }[], pool: Pick<Pool, "query">,
+): Promise<number> {
+  if (!validId(identity.organizationId) || !validId(identity.githubRepositoryId)) return 0;
+  const valid = entries.filter(({ sequence }) => sequence.length > 0 && sequence.length <= 180);
+  if (valid.length === 0) return 0;
   const generation = await diagnosticGeneration(identity.organizationId, pool);
-  if (generation == null || (identity.generation != null && identity.generation !== generation)) return false;
-  const clean = JSON.stringify(sanitize(structured(content)));
-  if (!clean || Buffer.byteLength(clean) > MAX_CONTENT_BYTES) throw new Error("diagnostic artifact exceeds limit");
-  const ciphertext = seal(clean, getSealingKey());
+  if (generation == null || (identity.generation != null && identity.generation !== generation)) return 0;
+  const key = getSealingKey();
+  const ciphertexts = valid.map(({ content }) => {
+    const clean = JSON.stringify(sanitize(structured(content)));
+    if (!clean || Buffer.byteLength(clean) > MAX_CONTENT_BYTES) throw new Error("diagnostic artifact exceeds limit");
+    return seal(clean, key);
+  });
+  const single = valid.length === 1;
+  const input = single
+    ? "(SELECT $6::text AS sequence, $7::bytea AS ciphertext) AS entry"
+    : "unnest($6::text[], $7::bytea[]) AS entry(sequence, ciphertext)";
   const result = await pool.query({
     text: `WITH consent AS (
        SELECT c.organization_id,c.github_organization_id,c.generation,c.retention_days
@@ -73,11 +90,12 @@ export async function captureDiagnostic(
      INSERT INTO diagnostic_archive_artifacts
       (organization_id, github_organization_id, github_repository_id, review_id, review_public_id,
        generation, kind, sequence, ciphertext, captured_at, expires_at)
-     SELECT $1,c.github_organization_id,$2,$3,$4,c.generation,$5,$6,$7,
+     SELECT $1,c.github_organization_id,$2,$3,$4,c.generation,$5,entry.sequence,entry.ciphertext,
        coalesce($9::timestamptz,now()),coalesce($9::timestamptz,now()) + c.retention_days * interval '1 day'
      FROM consent c
      JOIN installations i ON i.org_id=c.organization_id
      JOIN repositories r ON r.installation_id=i.id AND r.github_repo_id=$2
+     CROSS JOIN ${input}
      WHERE i.org_id=c.organization_id
        AND ($3::bigint IS NULL OR EXISTS (
          SELECT 1 FROM reviews v WHERE v.id=$3 AND v.repository_id=r.id
@@ -86,15 +104,16 @@ export async function captureDiagnostic(
        AND ($3::bigint IS NOT NULL OR $4::uuid IS NULL)
        AND ($9::timestamptz IS NULL OR $9::timestamptz > now()-interval '90 days')
        AND NOT EXISTS (SELECT 1 FROM diagnostic_archive_artifacts a
-         WHERE a.organization_id=$1 AND a.generation=c.generation AND a.kind=$5 AND a.sequence=$6)
+         WHERE a.organization_id=$1 AND a.generation=c.generation AND a.kind=$5 AND a.sequence=entry.sequence)
      ON CONFLICT DO NOTHING`,
     values:
     [identity.organizationId, identity.githubRepositoryId,
-      identity.reviewId ?? null, identity.reviewPublicId ?? null, kind, sequence, ciphertext,
+      identity.reviewId ?? null, identity.reviewPublicId ?? null, kind,
+      single ? valid[0]!.sequence : valid.map(entry => entry.sequence), single ? ciphertexts[0] : ciphertexts,
       generation, identity.eventAt ?? null],
     query_timeout: 1500,
   } as QueryConfig);
-  return result.rowCount === 1;
+  return result.rowCount ?? 0;
 }
 
 /** Capture failures are content-free and never alter publication. */
@@ -109,22 +128,40 @@ export async function captureDiagnosticBestEffort(
   }
 }
 
+/** Submit one bounded write at a time instead of queueing each observed reply on the diagnostic pool. */
+export async function captureThreadRepliesBestEffort(
+  identity: DiagnosticIdentity, replies: readonly { commentId: number }[], pool?: Pick<Pool, "query">,
+): Promise<void> {
+  for (let offset = 0; offset < replies.length; offset += REPLY_BATCH_SIZE) {
+    const entries = replies.slice(offset, offset + REPLY_BATCH_SIZE)
+      .map(reply => ({ sequence: `github:${reply.commentId}`, content: reply }));
+    try {
+      await captureDiagnosticEntries(identity, "thread_reply", entries, pool ?? getDiagnosticPool());
+    } catch (error) {
+      await recordDiagnosticFailure(identity, "thread_reply", error, pool, entries.length);
+    }
+  }
+}
+
 export async function recordDiagnosticFailure(identity: DiagnosticIdentity, kind: DiagnosticKind,
-  error: unknown, pool?: Pick<Pool, "query">): Promise<void> {
+  error: unknown, pool?: Pick<Pool, "query">, occurrences = 1): Promise<void> {
   const code = error instanceof Error && "code" in error ? error.code : undefined;
   let failureCode = "capture_failed";
   if (code === "55P03") failureCode = "database_lock_unavailable";
   if (code === "57014") failureCode = "database_query_canceled";
+  if (code === undefined && error instanceof Error && error.message === "timeout exceeded when trying to connect") {
+    failureCode = "database_pool_checkout_timeout";
+  }
   try {
     await (pool ?? getDiagnosticPool()).query({
       text: `INSERT INTO diagnostic_archive_failures (organization_id, review_id, kind, failure_code)
-        VALUES ($1,$2,$3,$4)`,
-      values: [identity.organizationId, identity.reviewId ?? null, kind, failureCode],
+        SELECT $1,$2,$3,$4 FROM generate_series(1,$5::int)`,
+      values: [identity.organizationId, identity.reviewId ?? null, kind, failureCode, occurrences],
       query_timeout: 1500,
     } as QueryConfig);
   } catch {
     console.error("diagnostic archive capture failed", { organizationId: identity.organizationId,
-      reviewId: identity.reviewId ?? null, kind, failureCode });
+      reviewId: identity.reviewId ?? null, kind, failureCode, occurrences });
   }
 }
 
