@@ -805,6 +805,7 @@ export async function listOpenPullRequestHeadsPage(
   repoFullName: string,
   page: number,
   signal?: AbortSignal,
+  githubRepositoryId?: string,
 ): Promise<{ pullRequests: OpenPullRequestHead[]; nextPage: number | null }> {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(repoFullName) ||
       !Number.isSafeInteger(page) || page < 1) {
@@ -816,6 +817,10 @@ export async function listOpenPullRequestHeadsPage(
   });
   const response = await githubFetch(token, "GET", `${path}?${query}`, undefined, signal);
   const expected = new URL(`${apiBase()}${path}`);
+  // GitHub may use the repository's ID in Link headers. Requests still use the named endpoint.
+  const canonicalPath = githubRepositoryId && /^[1-9][0-9]*$/u.test(githubRepositoryId)
+    ? new URL(`${apiBase()}/repositories/${githubRepositoryId}/pulls`).pathname
+    : null;
   let nextPage: number | null = null;
   const relations = new Set<string>();
   const link = response.headers.get("link");
@@ -826,7 +831,8 @@ export async function listOpenPullRequestHeadsPage(
       relations.add(match[2]!);
       const url = new URL(match[1]!);
       const linkedPage = Number(url.searchParams.get("page"));
-      if (url.origin !== expected.origin || url.pathname !== expected.pathname ||
+      if (url.origin !== expected.origin ||
+          (url.pathname !== expected.pathname && url.pathname !== canonicalPath) ||
           url.username || url.password || url.hash ||
           [...url.searchParams].length !== 5 ||
           !["state", "per_page", "sort", "direction"].every((key) =>

@@ -165,6 +165,7 @@ type Sleep = (milliseconds: number) => Promise<void>;
 
 export interface OperationalReviewRepository {
   repositoryId: number;
+  githubRepositoryId: string;
   installationId: number;
   repoFullName: string;
 }
@@ -180,6 +181,7 @@ interface ReviewMonitoringOptions {
 const CURRENT_OPERATIONAL_REVIEWS_SQL = `
     WITH current_terminal_reviews AS (
       SELECT review.*, repository.full_name AS repo_full_name,
+             repository.github_repo_id::text AS github_repository_id,
              installation.github_installation_id
         FROM reviews AS review
         JOIN repositories AS repository ON repository.id = review.repository_id
@@ -266,7 +268,9 @@ export async function checkOutstandingOperationalReviews(
             }
             pages += 1;
             const live: Awaited<ReturnType<typeof listOpenPullRequestHeadsPage>> = await Promise.race([
-              github.listOpenPullRequestHeadsPage(credential, repository.repoFullName, page, signal),
+              github.listOpenPullRequestHeadsPage(
+                credential, repository.repoFullName, page, signal, repository.githubRepositoryId,
+              ),
               aborted,
             ]);
             signal.throwIfAborted();
@@ -1011,10 +1015,11 @@ export async function runDatabaseMonitoringChecks(
          FROM github_webhook_redelivery_state WHERE id = 1) AS webhook_scan_error_category,
       (SELECT COALESCE(jsonb_agg(jsonb_build_object(
                 'repositoryId', candidate.repository_id,
+                'githubRepositoryId', candidate.github_repository_id,
                 'installationId', candidate.github_installation_id,
                 'repoFullName', candidate.repo_full_name
               ) ORDER BY candidate.repository_id), '[]'::jsonb)::text
-         FROM (SELECT DISTINCT repository_id, github_installation_id, repo_full_name
+         FROM (SELECT DISTINCT repository_id, github_repository_id, github_installation_id, repo_full_name
                  FROM operational_failures ORDER BY repository_id LIMIT 21
               ) AS candidate) AS operational_failure_repositories,
       (SELECT count(*)::text FROM reviews

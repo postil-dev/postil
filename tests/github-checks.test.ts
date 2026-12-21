@@ -56,6 +56,29 @@ describe("open pull request head listing", () => {
     expect(requested).toEqual([nextUrl.replace("page=2", "page=1"), nextUrl]);
   });
 
+  test("accepts canonical pagination for the exact GitHub repository ID", async () => {
+    const canonicalUrl = nextUrl.replace("/repos/octo/repo/", "/repositories/123456/");
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requested.push(String(input));
+      return Response.json([pull], {
+        headers: requested.length === 1 ? { link: `<${canonicalUrl}>; rel="next"` } : {},
+      });
+    }) as unknown as typeof fetch;
+    expect(await listOpenPullRequestHeadsPage(crypto.randomUUID(), "octo/repo", 1, undefined, "123456"))
+      .toEqual({ pullRequests: [{ number: 41, headSha: pull.head.sha, draft: false }], nextPage: 2 });
+    await listOpenPullRequestHeadsPage(crypto.randomUUID(), "octo/repo", 2, undefined, "123456");
+    expect(requested).toEqual([nextUrl.replace("page=2", "page=1"), nextUrl]);
+
+    for (const repositoryId of [undefined, "999999"]) {
+      globalThis.fetch = (async () => Response.json([pull], {
+        headers: { link: `<${canonicalUrl}>; rel="next"` },
+      })) as unknown as typeof fetch;
+      await expect(listOpenPullRequestHeadsPage(crypto.randomUUID(), "octo/repo", 1, undefined, repositoryId))
+        .rejects.toThrow("pagination changed its endpoint");
+    }
+  });
+
   test("rejects malformed list shapes, PR numbers, states, head identities and draft flags", async () => {
     for (const value of [{}, null, [null], [{ ...pull, number: 0 }], [{ ...pull, number: 1.5 }],
       [{ ...pull, number: "41" }], [{ ...pull, state: "closed" }], [{ ...pull, draft: undefined }],
