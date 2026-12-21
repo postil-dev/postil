@@ -45,7 +45,7 @@ function validId(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value > 0;
 }
 
-/** Consent is checked in the same statement that writes the encrypted artifact. */
+/** A shared consent lock fences changes without serializing captures. */
 export async function captureDiagnostic(
   identity: DiagnosticIdentity,
   kind: DiagnosticKind,
@@ -62,13 +62,13 @@ export async function captureDiagnostic(
   const ciphertext = seal(clean, getSealingKey());
   const result = await pool.query({
     text: `WITH consent AS (
-       UPDATE diagnostic_archive_consents c SET changed_at=c.changed_at
-       FROM organizations o
-       WHERE c.organization_id=$1 AND o.id=c.organization_id
+       SELECT c.organization_id,c.github_organization_id,c.generation,c.retention_days
+       FROM diagnostic_archive_consents c JOIN organizations o ON o.id=c.organization_id
+       WHERE c.organization_id=$1
          AND o.github_org_id=c.github_organization_id
          AND c.enabled AND c.retention_days=90
          AND ($8::bigint IS NULL OR c.generation=$8)
-       RETURNING c.organization_id,c.github_organization_id,c.generation,c.retention_days
+       FOR SHARE OF c
      )
      INSERT INTO diagnostic_archive_artifacts
       (organization_id, github_organization_id, github_repository_id, review_id, review_public_id,
