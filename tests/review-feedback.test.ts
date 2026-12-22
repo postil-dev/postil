@@ -51,9 +51,9 @@ describe("bounded review feedback context", () => {
       comments: Array.from({ length: replies }, (_, j) => ({ ...context().threads[0]!.comments[0]!, commentId: rootCommentId + i * 100 + j + 1, body: "" })),
     })) });
     expect(() => serializeReviewFeedback(many(20, 0))).not.toThrow();
-    expect(() => serializeReviewFeedback(many(21, 0))).toThrow("bounds");
+    expect(() => serializeReviewFeedback(many(21, 0))).toThrow("exceeds 20 actionable threads");
     expect(() => serializeReviewFeedback(many(1, 20))).not.toThrow();
-    expect(() => serializeReviewFeedback(many(1, 21))).toThrow("bounds");
+    expect(() => serializeReviewFeedback(many(1, 21))).toThrow("exceeds 20 comments in one thread");
     expect(() => serializeReviewFeedback(many(8, 16))).not.toThrow();
     const total = many(8, 16);
     total.threads[0]!.comments.push({ ...total.threads[0]!.comments[0]!, commentId: rootCommentId + 90 });
@@ -62,7 +62,7 @@ describe("bounded review feedback context", () => {
     body.threads[0]!.comments[0]!.body = "λ".repeat(2048);
     expect(() => serializeReviewFeedback(body)).not.toThrow();
     body.threads[0]!.comments[0]!.body += "x";
-    expect(() => serializeReviewFeedback(body)).toThrow("bounds");
+    expect(() => serializeReviewFeedback(body)).toThrow("reply body exceeds 4 KiB");
     const aggregate = many(1, 16);
     let remaining = 32 * 1024 - Buffer.byteLength(serializeReviewFeedback(aggregate));
     for (const comment of aggregate.threads[0]!.comments) {
