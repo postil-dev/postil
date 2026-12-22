@@ -54,7 +54,7 @@ mock.module("@/lib/private-repository-entitlement", () => ({ ...realEntitlement,
 }));
 
 const { admitReviewFeedbackEvent, reconcileReviewFeedback, reviewFeedbackDigest, reviewFeedbackEnabled, scheduleReviewFeedbackReconciliationJobs, serializeReviewFeedback, writeReviewFeedbackFile } = await import("@/lib/review-feedback");
-const { claimJob, completeJob, enqueueJob, enqueueReviewJobOnce, failJob, requeueJobsOwnedBy } = await import("@/lib/queue");
+const { claimJob, completeJob, enqueueJob, enqueueReviewJobOnce, failJob, isPermanentJobError, requeueJobsOwnedBy } = await import("@/lib/queue");
 const { deferHostedReviewForRelease, activateHostedInferenceRelease } = await import("@/lib/release-job-rollout");
 const { closeDb } = await import("@/lib/db");
 const { controlReviewFeedbackMode } = await import("../scripts/control-review-feedback");
@@ -966,11 +966,15 @@ describeDb("durable review feedback admission", () => {
       jobs: (await pool.query("SELECT count(*)::int AS n FROM jobs WHERE kind = 'review-feedback' AND payload->>'prNumber' = $1", [String(prNumber)])).rows[0].n,
     });
     const poll = async () => (await pool.query("SELECT last_error, next_poll_at FROM review_feedback_polls WHERE github_repo_id = 72 AND pr_number = $1", [prNumber])).rows[0];
-    const noAdmission = async (message: string) => {
+    const noAdmission = async (message: string, permanent = false) => {
       const before = await counts();
-      await expect(reconcileReviewFeedback(payload, pool)).rejects.toThrow(message);
+      const rejection = reconcileReviewFeedback(payload, pool);
+      await expect(rejection).rejects.toThrow(message);
+      expect(isPermanentJobError(await rejection.catch((error: unknown) => error))).toBe(permanent);
       expect(await counts()).toEqual(before);
-      expect((await poll()).last_error).toContain(message);
+      const state = await poll();
+      expect(state.last_error).toContain(message);
+      expect(state.next_poll_at.getTime()).toBeGreaterThan(Date.now());
     };
     try {
       globalThis.fetch = (async (_url, options) => {
@@ -1037,15 +1041,15 @@ describeDb("durable review feedback admission", () => {
       await noAdmission("published thread is incomplete");
       nodes[99]!.comments.pageInfo.hasNextPage = false;
       nodes[99] = nodes[0]!;
-      await noAdmission("thread identity is invalid");
+      await noAdmission("thread identity is invalid", true);
       nodes = Array.from({ length: 100 }, (_, i) => root(i));
       for (let i = 0; i < 21; i++) nodes[i]!.comments.nodes.push(comment(i, 100 + i));
       nodes[99]!.comments.nodes.push(comment(99));
       await noAdmission("exceeds 20 human actors");
       nodes = Array.from({ length: 21 }, (_, i) => ({ ...root(i), isResolved: true, resolvedBy: actor }));
-      await noAdmission("context identity or bounds");
+      await noAdmission("exceeds 20 actionable threads", true);
       for (const [threads, replies, body, error] of [
-        [1, 1, "λ".repeat(2049), "context identity or bounds"],
+        [1, 1, "λ".repeat(2049), "reply body exceeds 4 KiB"],
         [8, 17, "Evidence.", "exceeds 128 comments"],
         [8, 1, "x".repeat(4096), "exceeds 32 KiB"],
       ] as const) {
@@ -1053,7 +1057,7 @@ describeDb("durable review feedback admission", () => {
         for (const [i, node] of nodes.entries()) for (let j = 0; j < replies; j++) {
           node.comments.nodes.push({ ...comment(i, 51, body), databaseId: String(rootId + i * 100 + j + 1) });
         }
-        await noAdmission(error);
+        await noAdmission(error, true);
       }
       nodes = Array.from({ length: 100 }, (_, i) => root(i));
       nodes[99]!.comments.nodes.push(comment(99));

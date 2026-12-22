@@ -55,6 +55,50 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => { await closeDb(); if (database) await database.drop(); });
 
+  test("live reply capture can share the historical archive consent lock", async () => {
+    const archiveOrganization = await pool.query<{ id: string }>(
+      "INSERT INTO organizations (slug,name,github_org_id) VALUES ('concurrent-archive','Concurrent Archive',$1) RETURNING id",
+      [githubOrg + 2],
+    );
+    const organizationId = Number(archiveOrganization.rows[0]!.id);
+    const archiveInstallation = await pool.query<{ id: string }>(
+      "INSERT INTO installations (github_installation_id,org_id,account_type,account_login) VALUES (900003,$1,'Organization','concurrent-archive') RETURNING id",
+      [organizationId],
+    );
+    const githubRepositoryId = githubRepo + 2;
+    await pool.query(
+      "INSERT INTO repositories (installation_id,github_repo_id,full_name,private,enabled) VALUES ($1,$2,'concurrent-archive/sample',false,true)",
+      [archiveInstallation.rows[0]!.id, githubRepositoryId],
+    );
+    expect(await enableDiagnosticConsent("concurrent-archive", githubOrg + 2, pool)).toBe(true);
+
+    const backfill = await pool.connect();
+    try {
+      await backfill.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await backfill.query("SELECT organization_id FROM diagnostic_archive_consents WHERE organization_id=$1 FOR SHARE",
+        [organizationId]);
+      const replies = Array.from({ length: 6 }, (_, number) => captureDiagnosticBestEffort(
+        { organizationId, githubRepositoryId }, "thread_reply", `concurrent-reply-${number}`, { body: "example reply" },
+      ));
+      await Promise.all(replies);
+      const result = await pool.query(
+        `SELECT (SELECT count(*)::int FROM diagnostic_archive_artifacts WHERE organization_id=$1) AS captured,
+          (SELECT count(*)::int FROM diagnostic_archive_failures WHERE organization_id=$1) AS failed,
+          (SELECT count(*)::int FROM diagnostic_archive_failures
+            WHERE organization_id=$1 AND failure_code='capture_failed') AS checkout_or_unknown`,
+        [organizationId],
+      );
+      expect(result.rows[0]).toEqual({ captured: 6, failed: 0, checkout_or_unknown: 0 });
+      const duplicate = () => captureDiagnostic(
+        { organizationId, githubRepositoryId }, "thread_reply", "concurrent-duplicate", { body: "example reply" }, pool,
+      );
+      expect((await Promise.all([duplicate(), duplicate()])).sort()).toEqual([false, true]);
+    } finally {
+      await backfill.query("ROLLBACK");
+      backfill.release();
+    }
+  });
+
   test("consent, tenant fence, all classes, redaction, and 90-day expiry", async () => {
     expect(await captureDiagnostic(identity(), "review_input", "before", { code: "example" }, pool)).toBe(false);
     expect(await enableDiagnosticConsent("fictional-review-org", githubOrg, pool)).toBe(true);

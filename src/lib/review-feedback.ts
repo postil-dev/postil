@@ -12,7 +12,7 @@ import { isGratitudeOnly, isPostilBotLogin } from "@/lib/github/conversation";
 import { readGitHubReviewFeedback, type ReviewFeedbackActor } from "@/lib/github/publication-threads";
 import { parsePostilApproveCommand, parsePostilDismissCommand, isPostilReviewCommand } from "@/lib/mentions";
 import { canProcessRepositoryInference } from "@/lib/private-repository-entitlement";
-import { enqueueReviewJobOnce, type ReviewJobPayload } from "@/lib/queue";
+import { enqueueReviewJobOnce, PermanentJobError, type ReviewJobPayload } from "@/lib/queue";
 import { redactAndTruncate } from "@/lib/redact";
 
 /** Stage one: observe and authorize thread evidence, then admit a full feedback review.
@@ -157,14 +157,25 @@ function positiveId(value: unknown): value is number {
 /** Validate and serialize exact feedback bytes shared by hashing and CLI input. */
 export function serializeReviewFeedback(context: ReviewFeedbackContext): string {
   const parsed = feedbackSchema.safeParse(context);
-  if (!parsed.success) throw new Error("review feedback context identity or bounds are invalid");
+  if (!parsed.success) {
+    const issues = parsed.error.issues;
+    let bound = "";
+    if (issues.some(({ code, path }) => code === "too_big" && path.length === 1 && path[0] === "threads")) {
+      bound = ": exceeds 20 actionable threads";
+    } else if (issues.some(({ code, path }) => code === "too_big" && path.length === 3 && path[2] === "comments")) {
+      bound = ": exceeds 20 comments in one thread";
+    } else if (issues.some(({ code, path }) => code === "custom" && path.length === 5 && path[4] === "body")) {
+      bound = ": reply body exceeds 4 KiB";
+    }
+    throw new PermanentJobError(`review feedback context identity or bounds are invalid${bound}`);
+  }
   const roots = new Set<number>();
   const comments = new Set<number>();
   for (const thread of context.threads) {
     if (!positiveId(thread.rootCommentId) || roots.has(thread.rootCommentId) ||
         typeof thread.findingId !== "string" || !thread.findingId.trim() || Buffer.byteLength(thread.findingId) > 128 ||
         typeof thread.resolved !== "boolean" || !Array.isArray(thread.comments) || thread.comments.length > 20) {
-      throw new Error("review feedback thread identity is invalid");
+      throw new PermanentJobError("review feedback thread identity is invalid");
     }
     roots.add(thread.rootCommentId);
     for (const comment of thread.comments) {
@@ -174,15 +185,15 @@ export function serializeReviewFeedback(context: ReviewFeedbackContext): string 
           typeof comment.body !== "string" || typeof comment.updatedAt !== "string" ||
           !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(comment.updatedAt) ||
           !Number.isFinite(Date.parse(comment.updatedAt))) {
-        throw new Error("review feedback reply identity is invalid");
+        throw new PermanentJobError("review feedback reply identity is invalid");
       }
       comments.add(comment.commentId);
     }
   }
-  if (comments.size > 128) throw new Error("review feedback exceeds 128 comments");
+  if (comments.size > 128) throw new PermanentJobError("review feedback exceeds 128 comments");
   // Schema parsing fixes object-key order across PostgreSQL jsonb round trips.
   const bytes = JSON.stringify(parsed.data);
-  if (Buffer.byteLength(bytes) > REVIEW_FEEDBACK_MAX_BYTES) throw new Error("review feedback exceeds 32 KiB");
+  if (Buffer.byteLength(bytes) > REVIEW_FEEDBACK_MAX_BYTES) throw new PermanentJobError("review feedback exceeds 32 KiB");
   return bytes;
 }
 
@@ -392,6 +403,8 @@ export async function reconcileReviewFeedback(
           `github:${comment.commentId}`, comment);
       }
     }
+    // Invalid snapshots are terminal for this job. The poll deadline below
+    // still lets the watchdog observe changed GitHub evidence.
     const digest = reviewFeedbackDigest(reviewFeedback);
     const live = await getPullRequestReviewContext(token, repository.fullName, payload.prNumber, signal);
     signal.throwIfAborted();
