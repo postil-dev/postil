@@ -1,0 +1,3 @@
+-- The job count and pending webhook lookups use indexes on the live jobs table.
+-- The operational index release step builds them concurrently, outside this
+-- transactional migration stream. See README.md.

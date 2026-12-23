@@ -359,7 +359,7 @@ describeDb("iLert canary alert key migration", () => {
     expect(await ensureOperationalIndexes(pool!)).toEqual(firstReconciliation);
   }, 60_000);
 
-  test("builds only the canary index on the managed release path", async () => {
+  test("builds only the allowlisted indexes on the managed release path", async () => {
     const canaryIndex = "ilert_alert_events_canary_observation_idx";
     const unrelated = "reviews_running_started_at_idx";
     const expected = (await client!.query<{ definition: string }>(
@@ -378,10 +378,22 @@ describeDb("iLert canary alert key migration", () => {
     const driftedUnrelated = await indexIdentity(client!, unrelated);
     await client!.query(`DROP INDEX "${canaryIndex}"`);
 
-    expect(MANAGED_RELEASE_OPERATIONAL_INDEXES).toEqual([canaryIndex]);
-    expect(await ensureOperationalIndexes(pool!, { managedRelease: true })).toEqual([
-      canaryIndex,
-    ]);
+    const jobStateIndex = "jobs_metrics_kind_status_idx";
+    const webhookIndex = "jobs_webhook_dispatch_receipt_idx";
+    const managedIndexes = [jobStateIndex, webhookIndex, canaryIndex];
+    await client!.query(`DROP INDEX "${jobStateIndex}", "${webhookIndex}"`);
+    // A narrower index with the same keys must not count as the reviewed index.
+    await client!.query(`CREATE INDEX "${jobStateIndex}" ON jobs (kind, status) WHERE status = 'done'`);
+    const wrongIndex = await indexIdentity(client!, jobStateIndex);
+    await expect(ensureOperationalIndexes(pool!, { managedRelease: true }))
+      .rejects.toThrow(`operational index ${jobStateIndex} has an unexpected definition`);
+    expect(await indexIdentity(client!, jobStateIndex)).toEqual(wrongIndex);
+    await client!.query(`DROP INDEX "${jobStateIndex}"`);
+
+    expect(MANAGED_RELEASE_OPERATIONAL_INDEXES).toEqual(managedIndexes);
+    expect(await ensureOperationalIndexes(pool!, { managedRelease: true })).toEqual(managedIndexes);
+    expect(await indexIdentity(client!, jobStateIndex)).toMatchObject({ unique: false, valid: true });
+    expect(await indexIdentity(client!, webhookIndex)).toMatchObject({ unique: false, valid: true });
     expect(await indexIdentity(client!, canaryIndex)).toMatchObject({
       unique: false,
       valid: true,
