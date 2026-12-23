@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
 import { createCheckRun, GitHubHttpError } from "@/lib/github/checks";
@@ -19,6 +20,7 @@ import {
   failJob,
   isBoundedJobRetryError,
   nextClaimPollDelay,
+  workerIdlePollMaxMs,
   queueDepth,
   requeueJobsOwnedBy,
   retryJobIndefinitely,
@@ -67,6 +69,36 @@ function claimBudgetedJob(
  */
 describe("claim poll pacing", () => {
   const state = { idleDelayMs: 4_000, pollIntervalMs: 1_000, idlePollMaxMs: 900_000 };
+
+  test("hosted idle backoff stays within one heartbeat interval before jitter", () => {
+    const { env } = Bun.TOML.parse(readFileSync("fly.toml", "utf8")) as {
+      env: Record<string, string>;
+    };
+    const pollIntervalMs = Number(env.WORKER_POLL_INTERVAL_MS);
+    const heartbeatMs = Number(env.WORKER_HEARTBEAT_INTERVAL_MS);
+    const idlePollMaxMs = workerIdlePollMaxMs(
+      pollIntervalMs, Number(env.WORKER_IDLE_POLL_MAX_MS), true, heartbeatMs,
+    );
+    let idleDelayMs = pollIntervalMs;
+    let elapsedMs = 0;
+    // A quiet ten minutes should need at most 25 claim attempts per worker.
+    for (let attempt = 0; attempt < 25 && elapsedMs < 600_000; attempt++) {
+      const next = nextClaimPollDelay("empty", { idleDelayMs, pollIntervalMs, idlePollMaxMs });
+      expect(next.sleepMs).toBeLessThanOrEqual(heartbeatMs);
+      elapsedMs += next.sleepMs;
+      idleDelayMs = next.idleDelayMs;
+    }
+    expect(elapsedMs).toBeGreaterThanOrEqual(600_000);
+  });
+
+  test("preserves self-hosted and heartbeat-free backoff and the base poll interval", () => {
+    expect(workerIdlePollMaxMs(1_000, 900_000, false, 30_000)).toBe(900_000);
+    expect(workerIdlePollMaxMs(1_000, 900_000, true, null)).toBe(900_000);
+    expect(workerIdlePollMaxMs(60_000, 900_000, true, 30_000)).toBe(60_000);
+    for (const maximum of [29_999, 30_000, 30_001]) {
+      expect(workerIdlePollMaxMs(1_000, maximum, true, 30_000)).toBe(Math.min(maximum, 30_000));
+    }
+  });
 
   test("a deferred claim holds the base interval and leaves the idle delay alone", () => {
     expect(nextClaimPollDelay("deferred", state)).toEqual({
