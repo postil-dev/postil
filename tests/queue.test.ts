@@ -20,6 +20,7 @@ import {
   failJob,
   isBoundedJobRetryError,
   nextClaimPollDelay,
+  workerIdlePollMaxMs,
   queueDepth,
   requeueJobsOwnedBy,
   retryJobIndefinitely,
@@ -74,8 +75,10 @@ describe("claim poll pacing", () => {
       env: Record<string, string>;
     };
     const pollIntervalMs = Number(env.WORKER_POLL_INTERVAL_MS);
-    const idlePollMaxMs = Number(env.WORKER_IDLE_POLL_MAX_MS);
     const heartbeatMs = Number(env.WORKER_HEARTBEAT_INTERVAL_MS);
+    const idlePollMaxMs = workerIdlePollMaxMs(
+      pollIntervalMs, Number(env.WORKER_IDLE_POLL_MAX_MS), true, heartbeatMs,
+    );
     let idleDelayMs = pollIntervalMs;
     let elapsedMs = 0;
     // A quiet ten minutes should need at most 25 claim attempts per worker.
@@ -86,6 +89,15 @@ describe("claim poll pacing", () => {
       idleDelayMs = next.idleDelayMs;
     }
     expect(elapsedMs).toBeGreaterThanOrEqual(600_000);
+  });
+
+  test("preserves self-hosted and heartbeat-free backoff and the base poll interval", () => {
+    expect(workerIdlePollMaxMs(1_000, 900_000, false, 30_000)).toBe(900_000);
+    expect(workerIdlePollMaxMs(1_000, 900_000, true, null)).toBe(900_000);
+    expect(workerIdlePollMaxMs(60_000, 900_000, true, 30_000)).toBe(60_000);
+    for (const maximum of [29_999, 30_000, 30_001]) {
+      expect(workerIdlePollMaxMs(1_000, maximum, true, 30_000)).toBe(Math.min(maximum, 30_000));
+    }
   });
 
   test("a deferred claim holds the base interval and leaves the idle delay alone", () => {

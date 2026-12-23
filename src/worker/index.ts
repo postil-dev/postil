@@ -20,6 +20,7 @@ import {
   pruneCompletedWebhookDeliveries,
   requeueJobsOwnedBy,
   WEBHOOK_DELIVERY_RETENTION_BATCH_SIZE,
+  workerIdlePollMaxMs,
 } from "@/lib/queue";
 import { redactSecrets } from "@/lib/redact";
 import { recoverRespondDeliveryJobs } from "@/lib/respond-delivery";
@@ -51,12 +52,14 @@ import { watchdogPass } from "./watchdog";
 
 const CONCURRENCY = readPositiveIntEnv("WORKER_CONCURRENCY", 4);
 const POLL_INTERVAL_MS = readPositiveIntEnv("WORKER_POLL_INTERVAL_MS", 1_000);
-const IDLE_POLL_MAX_MS = Math.max(
+const HEARTBEAT_INTERVAL_MS = configuredWorkerHeartbeatIntervalMs();
+const IDLE_POLL_MAX_MS = workerIdlePollMaxMs(
   POLL_INTERVAL_MS,
   readPositiveIntEnv("WORKER_IDLE_POLL_MAX_MS", POLL_INTERVAL_MS),
+  optionalEnv("POSTIL_MANAGED_RELEASE") === "1",
+  HEARTBEAT_INTERVAL_MS,
 );
 const WATCHDOG_INTERVAL_MS = readPositiveIntEnv("WORKER_WATCHDOG_INTERVAL_MS", 60_000);
-const HEARTBEAT_INTERVAL_MS = configuredWorkerHeartbeatIntervalMs();
 const GATE_ENFORCEMENT_SWEEP_INTERVAL_MS = readPositiveIntEnv(
   "POSTIL_GATE_ENFORCEMENT_SWEEP_INTERVAL_MS",
   6 * 60 * 60 * 1000,

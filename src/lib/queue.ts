@@ -1191,6 +1191,19 @@ export async function claimJob(
   return outcome.status === "claimed" ? outcome.job : null;
 }
 
+/** Managed workers already wake for heartbeats. Bound their idle delay before jitter. */
+export function workerIdlePollMaxMs(
+  pollIntervalMs: number,
+  configuredMaxMs: number,
+  managed: boolean,
+  heartbeatMs: number | null,
+): number {
+  const ceiling = managed && heartbeatMs !== null
+    ? Math.min(configuredMaxMs, heartbeatMs)
+    : configuredMaxMs;
+  return Math.max(pollIntervalMs, ceiling);
+}
+
 /**
  * Poll delay for a claim loop that received no job.
  *
