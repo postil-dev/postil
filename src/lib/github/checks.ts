@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 import { apiBase } from "./app-auth";
 import { isPostilBotLogin } from "./conversation";
 import { GithubRateLimitError, githubResponseError } from "./rate-limit";
@@ -19,6 +21,7 @@ const ISSUE_COMMENTS_PAGE_SIZE = 100;
 const CHECK_RUN_CREATE_TIMEOUT_MS = 10_000;
 const CHECK_RUN_COMPLETE_TIMEOUT_MS = 10_000;
 const CHECK_RUN_VERIFY_TIMEOUT_MS = 10_000;
+const CHECK_RUN_PROPAGATION_DELAY_MS = 1_500;
 const CHECK_RUN_RECONCILE_TIMEOUT_MS = 5_000;
 const CHECK_RUNS_PAGE_SIZE = 100;
 const CHECK_RUNS_MAX_PAGES = 10;
@@ -418,9 +421,11 @@ async function loadCheckRun(
     return run;
   };
   const run = await read();
-  // The first GET after a successful PATCH can still show the old state.
-  // Share the original deadline and never repeat the write.
+  // GitHub can serve the old state across consecutive reads after publication.
+  // Give it time to propagate within the original verification deadline.
   if (recheckPending && (run.status === "in_progress" || run.status === "queued")) {
+    requestSignal.throwIfAborted();
+    await delay(CHECK_RUN_PROPAGATION_DELAY_MS, undefined, { signal: requestSignal });
     return read();
   }
   return run;
@@ -477,7 +482,13 @@ export async function verifyCompletedCheckRun(
   signal?: AbortSignal,
   expectedOutput?: { title: string; summary: string },
 ): Promise<void> {
-  const run = await loadCheckRun(token, repoFullName, expected, signal);
+  const run = await loadCheckRun(
+    token,
+    repoFullName,
+    expected,
+    signal,
+    expected.name === ADVISORY_CHECK_NAME && expected.requireOutput === true,
+  );
   assertCompletedCheckRun(run, expected, expectedOutput);
 }
 

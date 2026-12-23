@@ -650,6 +650,54 @@ describe("check-run publication verification", () => {
     ).resolves.toBeUndefined();
   });
 
+  test("rechecks a CLI advisory verdict after GitHub catches up", async () => {
+    const reads: number[] = [];
+    globalThis.fetch = (async (_input, init) => {
+      expect(init?.method).toBe("GET");
+      reads.push(performance.now());
+      const done = reads.at(-1)! - reads[0]! >= 1_000;
+      return Response.json({
+        id: expected.id,
+        name: expected.name,
+        external_id: expected.externalId,
+        head_sha: expected.headSha,
+        status: done ? "completed" : "in_progress",
+        conclusion: done ? expected.conclusion : null,
+        output: done ? { title: "Review", summary: "Ready" } : null,
+      });
+    }) as typeof fetch;
+
+    await verifyCompletedCheckRun("token", "octo/repo", {
+      ...expected,
+      requireOutput: true,
+    });
+    expect(reads).toHaveLength(2);
+  });
+
+  test("cancelling the advisory recheck stops the delayed read", async () => {
+    const controller = new AbortController();
+    let reads = 0;
+    globalThis.fetch = (async (_input) => {
+      reads++;
+      setTimeout(() => controller.abort(), 10);
+      return Response.json({
+        id: expected.id,
+        name: expected.name,
+        external_id: expected.externalId,
+        head_sha: expected.headSha,
+        status: "in_progress",
+      });
+    }) as typeof fetch;
+
+    await expect(
+      verifyCompletedCheckRun("token", "octo/repo", {
+        ...expected,
+        requireOutput: true,
+      }, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(reads).toBe(1);
+  });
+
   test("rejects pending and partial publication", async () => {
     globalThis.fetch = (async (_input) =>
       Response.json({
@@ -895,12 +943,15 @@ describe("check-run publication verification", () => {
       const signals: Array<AbortSignal | null | undefined> = [];
       const controller = new AbortController();
       const gate = { ...expected, name: "postil/gate", externalId: "postil:run:gate" };
+      let firstRead = 0;
       globalThis.fetch = (async (_input, init) => {
         methods.push(init?.method ?? "GET");
         signals.push(init?.signal);
         if (init?.method === "PATCH") return new Response(null, { status: 200 });
         const secondRead = methods.length === 4;
-        const done = secondRead && scenario !== "still pending";
+        if (methods.length === 3) firstRead = performance.now();
+        const done = secondRead && scenario !== "still pending" &&
+          performance.now() - firstRead >= 1_000;
         const wrongHead =
           (methods.length === 3 && scenario === "wrong initial head") ||
           (secondRead && scenario === "different head");
