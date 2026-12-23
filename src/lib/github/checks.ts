@@ -394,8 +394,9 @@ export async function completeCheckRun(
 async function loadCheckRun(
   token: string,
   repoFullName: string,
-  checkRunId: number,
+  expected: ExpectedCheckRunIdentity,
   signal?: AbortSignal,
+  recheckPending = false,
 ): Promise<CheckRunSnapshot> {
   const requestSignal = signal
     ? AbortSignal.any([
@@ -403,14 +404,26 @@ async function loadCheckRun(
         AbortSignal.timeout(CHECK_RUN_VERIFY_TIMEOUT_MS),
       ])
     : AbortSignal.timeout(CHECK_RUN_VERIFY_TIMEOUT_MS);
-  const response = await githubFetch(
-    token,
-    "GET",
-    `/repos/${repoFullName}/check-runs/${checkRunId}`,
-    undefined,
-    requestSignal,
-  );
-  return (await response.json()) as CheckRunSnapshot;
+  const read = async () => {
+    requestSignal.throwIfAborted();
+    const response = await githubFetch(
+      token,
+      "GET",
+      `/repos/${repoFullName}/check-runs/${expected.id}`,
+      undefined,
+      requestSignal,
+    );
+    const run = (await response.json()) as CheckRunSnapshot;
+    assertCheckRunIdentity(run, expected);
+    return run;
+  };
+  const run = await read();
+  // The first GET after a successful PATCH can still show the old state.
+  // Share the original deadline and never repeat the write.
+  if (recheckPending && (run.status === "in_progress" || run.status === "queued")) {
+    return read();
+  }
+  return run;
 }
 
 function assertCheckRunIdentity(
@@ -442,8 +455,7 @@ export async function verifyCheckRunIdentity(
   summary?: string | null;
   detailsUrl?: string | null;
 }> {
-  const run = await loadCheckRun(token, repoFullName, expected.id, signal);
-  assertCheckRunIdentity(run, expected);
+  const run = await loadCheckRun(token, repoFullName, expected, signal);
   return {
     status: run.status,
     conclusion: run.conclusion,
@@ -465,8 +477,15 @@ export async function verifyCompletedCheckRun(
   signal?: AbortSignal,
   expectedOutput?: { title: string; summary: string },
 ): Promise<void> {
-  const run = await loadCheckRun(token, repoFullName, expected.id, signal);
-  assertCheckRunIdentity(run, expected);
+  const run = await loadCheckRun(token, repoFullName, expected, signal);
+  assertCompletedCheckRun(run, expected, expectedOutput);
+}
+
+function assertCompletedCheckRun(
+  run: CheckRunSnapshot,
+  expected: ExpectedCompletedCheckRun,
+  expectedOutput?: { title: string; summary: string },
+): void {
   if (run.status !== "completed") {
     throw new CheckRunPublicationError(
       `GitHub check-run ${expected.id} is not completed`,
@@ -539,10 +558,14 @@ export async function completeExpectedCheckRun(
     signal,
     expected.detailsUrl,
   );
-  await verifyCompletedCheckRun(token, repoFullName, expected, signal, {
-    title,
-    summary,
-  });
+  const run = await loadCheckRun(
+    token,
+    repoFullName,
+    expected,
+    signal,
+    expected.name === GATE_CHECK_NAME,
+  );
+  assertCompletedCheckRun(run, expected, { title, summary });
 }
 
 /**

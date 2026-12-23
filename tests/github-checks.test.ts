@@ -881,6 +881,60 @@ describe("check-run publication verification", () => {
     expect(methods).toEqual(["GET", "PATCH", "GET"]);
   });
 
+  for (const [scenario, failure] of [
+    ["converges", null],
+    ["queued", null],
+    ["still pending", "is not completed"],
+    ["wrong initial head", "identity"],
+    ["different head", "identity"],
+    ["wrong output", "expected output"],
+    ["aborted", "lease expired"],
+  ] as const) {
+    test(`gate verification after a stale read: ${scenario}`, async () => {
+      const methods: string[] = [];
+      const signals: Array<AbortSignal | null | undefined> = [];
+      const controller = new AbortController();
+      const gate = { ...expected, name: "postil/gate", externalId: "postil:run:gate" };
+      globalThis.fetch = (async (_input, init) => {
+        methods.push(init?.method ?? "GET");
+        signals.push(init?.signal);
+        if (init?.method === "PATCH") return new Response(null, { status: 200 });
+        const secondRead = methods.length === 4;
+        const done = secondRead && scenario !== "still pending";
+        const wrongHead =
+          (methods.length === 3 && scenario === "wrong initial head") ||
+          (secondRead && scenario === "different head");
+        if (methods.length === 3 && scenario === "aborted") {
+          controller.abort(new Error("lease expired"));
+        }
+        return Response.json({
+          id: gate.id,
+          name: gate.name,
+          external_id: gate.externalId,
+          head_sha: wrongHead ? "other" : gate.headSha,
+          status: done ? "completed" : scenario === "queued" ? "queued" : "in_progress",
+          conclusion: done ? gate.conclusion : null,
+          output: done
+            ? { title: "Gate", summary: scenario === "wrong output" ? "Old" : "Ready" }
+            : null,
+        });
+      }) as typeof fetch;
+
+      const result = completeExpectedCheckRun(
+        "token", "octo/repo", gate, "Gate", "Ready", controller.signal,
+      );
+      if (failure) await expect(result).rejects.toThrow(failure);
+      else await result;
+      if (scenario === "aborted" || scenario === "wrong initial head") {
+        expect(methods).toEqual(["GET", "PATCH", "GET"]);
+      } else {
+        expect(methods).toEqual(["GET", "PATCH", "GET", "GET"]);
+        expect(signals[2]).toBeDefined();
+        expect(signals[3]).toBe(signals[2]);
+      }
+    });
+  }
+
   test("cleanup rejects a patch whose terminal output remains stale", async () => {
     let patched = false;
     globalThis.fetch = (async (_input, init) => {
