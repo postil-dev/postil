@@ -650,6 +650,54 @@ describe("check-run publication verification", () => {
     ).resolves.toBeUndefined();
   });
 
+  test("rechecks a CLI advisory verdict after GitHub catches up", async () => {
+    const reads: number[] = [];
+    globalThis.fetch = (async (_input, init) => {
+      expect(init?.method).toBe("GET");
+      reads.push(performance.now());
+      const done = reads.at(-1)! - reads[0]! >= 1_000;
+      return Response.json({
+        id: expected.id,
+        name: expected.name,
+        external_id: expected.externalId,
+        head_sha: expected.headSha,
+        status: done ? "completed" : "in_progress",
+        conclusion: done ? expected.conclusion : null,
+        output: done ? { title: "Review", summary: "Ready" } : null,
+      });
+    }) as typeof fetch;
+
+    await verifyCompletedCheckRun("token", "octo/repo", {
+      ...expected,
+      requireOutput: true,
+    });
+    expect(reads).toHaveLength(2);
+  });
+
+  test("cancelling the advisory recheck stops the delayed read", async () => {
+    const controller = new AbortController();
+    let reads = 0;
+    globalThis.fetch = (async (_input) => {
+      reads++;
+      setTimeout(() => controller.abort(), 10);
+      return Response.json({
+        id: expected.id,
+        name: expected.name,
+        external_id: expected.externalId,
+        head_sha: expected.headSha,
+        status: "in_progress",
+      });
+    }) as typeof fetch;
+
+    await expect(
+      verifyCompletedCheckRun("token", "octo/repo", {
+        ...expected,
+        requireOutput: true,
+      }, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(reads).toBe(1);
+  });
+
   test("rejects pending and partial publication", async () => {
     globalThis.fetch = (async (_input) =>
       Response.json({
@@ -880,6 +928,63 @@ describe("check-run publication verification", () => {
 
     expect(methods).toEqual(["GET", "PATCH", "GET"]);
   });
+
+  for (const [scenario, failure] of [
+    ["converges", null],
+    ["queued", null],
+    ["still pending", "is not completed"],
+    ["wrong initial head", "identity"],
+    ["different head", "identity"],
+    ["wrong output", "expected output"],
+    ["aborted", "lease expired"],
+  ] as const) {
+    test(`gate verification after a stale read: ${scenario}`, async () => {
+      const methods: string[] = [];
+      const signals: Array<AbortSignal | null | undefined> = [];
+      const controller = new AbortController();
+      const gate = { ...expected, name: "postil/gate", externalId: "postil:run:gate" };
+      let firstRead = 0;
+      globalThis.fetch = (async (_input, init) => {
+        methods.push(init?.method ?? "GET");
+        signals.push(init?.signal);
+        if (init?.method === "PATCH") return new Response(null, { status: 200 });
+        const secondRead = methods.length === 4;
+        if (methods.length === 3) firstRead = performance.now();
+        const done = secondRead && scenario !== "still pending" &&
+          performance.now() - firstRead >= 1_000;
+        const wrongHead =
+          (methods.length === 3 && scenario === "wrong initial head") ||
+          (secondRead && scenario === "different head");
+        if (methods.length === 3 && scenario === "aborted") {
+          controller.abort(new Error("lease expired"));
+        }
+        return Response.json({
+          id: gate.id,
+          name: gate.name,
+          external_id: gate.externalId,
+          head_sha: wrongHead ? "other" : gate.headSha,
+          status: done ? "completed" : scenario === "queued" ? "queued" : "in_progress",
+          conclusion: done ? gate.conclusion : null,
+          output: done
+            ? { title: "Gate", summary: scenario === "wrong output" ? "Old" : "Ready" }
+            : null,
+        });
+      }) as typeof fetch;
+
+      const result = completeExpectedCheckRun(
+        "token", "octo/repo", gate, "Gate", "Ready", controller.signal,
+      );
+      if (failure) await expect(result).rejects.toThrow(failure);
+      else await result;
+      if (scenario === "aborted" || scenario === "wrong initial head") {
+        expect(methods).toEqual(["GET", "PATCH", "GET"]);
+      } else {
+        expect(methods).toEqual(["GET", "PATCH", "GET", "GET"]);
+        expect(signals[2]).toBeDefined();
+        expect(signals[3]).toBe(signals[2]);
+      }
+    });
+  }
 
   test("cleanup rejects a patch whose terminal output remains stale", async () => {
     let patched = false;
