@@ -1,5 +1,5 @@
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
-import { Pool } from "pg";
+import { Pool, type PoolConfig } from "pg";
 import { parse as parseConnectionString } from "pg-connection-string";
 
 import { requireEnv } from "@/lib/env";
@@ -14,6 +14,18 @@ let database: Database | undefined;
 
 const DATABASE_CONNECT_TIMEOUT_MS = 2_000;
 const DEFAULT_POOL_MAX = 10;
+
+function createPool(config: PoolConfig): Pool {
+  const pool = new Pool(config);
+  // pg forwards idle disconnects to the pool, but a checked-out client
+  // emits its own error, including between statements in a transaction.
+  // Leave rejection and disposal to pg. Never log the client or error object.
+  const onClientError = () => console.error("[db] checked-out connection lost");
+  pool.on("error", () => console.error("[db] idle connection lost"));
+  pool.on("acquire", (client) => client.on("error", onClientError));
+  pool.on("release", (_, client) => client.removeListener("error", onClientError));
+  return pool;
+}
 
 /**
  * Lazy singleton so `next build` never needs a live database. The first
@@ -32,7 +44,7 @@ export function getDb(): Database {
       // (including the parser's own, which echoes the offending URL) before it
       // escapes. Never log the URL itself.
       parseConnectionString(connectionString);
-      pool = new Pool({
+      pool = createPool({
         connectionString,
         max: positiveIntEnv("POSTIL_DB_POOL_MAX", DEFAULT_POOL_MAX),
         connectionTimeoutMillis: DATABASE_CONNECT_TIMEOUT_MS,
@@ -59,7 +71,7 @@ export function getDiagnosticPool(): Pool {
   if (!diagnosticPool) {
     const connection = new URL(requireEnv("DATABASE_URL"));
     connection.searchParams.delete("options");
-    diagnosticPool = new Pool({
+    diagnosticPool = createPool({
       connectionString: connection.toString(),
       max: 1,
       connectionTimeoutMillis: 400,

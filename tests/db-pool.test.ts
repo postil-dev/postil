@@ -59,3 +59,31 @@ describe("getDb with a malformed DATABASE_URL", () => {
     expect(redacted).toContain("[redacted]");
   });
 });
+
+describe("database connection loss", () => {
+  test("both pools handle idle and borrowed client errors without logging connection details", async () => {
+    const { Client } = await import("pg");
+    const { spyOn } = await import("bun:test");
+    process.env.DATABASE_URL = "postgresql://localhost/test";
+    const { getPool, getDiagnosticPool, closeDb } = await import("@/lib/db");
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const pool of [getPool(), getDiagnosticPool()]) {
+        const client = new Client();
+        const error = new Error("unexpected disconnect with private details");
+        expect(() => pool.emit("error", error, client)).not.toThrow();
+        for (let i = 0; i < 2; i++) {
+          pool.emit("acquire", client);
+          expect(() => client.emit("error", error)).not.toThrow();
+          pool.emit("release", error, client);
+          expect(client.listenerCount("error")).toBe(0);
+        }
+      }
+      expect(log).toHaveBeenCalledTimes(6);
+      expect(JSON.stringify(log.mock.calls)).not.toContain("private details");
+    } finally {
+      log.mockRestore();
+      await closeDb();
+    }
+  });
+});
