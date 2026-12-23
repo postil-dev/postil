@@ -12,6 +12,8 @@ interface OperationalIndex {
   name: string;
   createSql: string;
   definitionFragments: string[];
+  /** PostgreSQL definition suffix, including method, keys and any predicate. */
+  definitionSuffix?: string;
   requiredColumns?: {
     relation: string;
     columns: string[];
@@ -56,6 +58,22 @@ const OPERATIONAL_INDEXES: OperationalIndex[] = [
       "status",
       "running",
     ],
+  },
+  {
+    name: "jobs_metrics_kind_status_idx",
+    createSql:
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS "jobs_metrics_kind_status_idx" ON "jobs" ("kind", "status")',
+    definitionFragments: ["public.jobs"],
+    definitionSuffix: "ON public.jobs USING btree (kind, status)",
+  },
+  {
+    name: "jobs_webhook_dispatch_receipt_idx",
+    createSql: `CREATE INDEX CONCURRENTLY IF NOT EXISTS "jobs_webhook_dispatch_receipt_idx" ON "jobs"
+      (("payload"->>'deliveryId'), "status") WHERE "kind" = 'webhook-dispatch'
+      AND "status" IN ('queued', 'running', 'failed')`,
+    definitionFragments: ["public.jobs"],
+    definitionSuffix: `ON public.jobs USING btree ((payload ->> 'deliveryId'::text), status)
+      WHERE ((kind = 'webhook-dispatch'::text) AND (status = ANY (ARRAY['queued'::job_status, 'running'::job_status, 'failed'::job_status])))`,
   },
   {
     name: "jobs_running_locked_at_idx",
@@ -159,6 +177,8 @@ const OPERATIONAL_INDEXES: OperationalIndex[] = [
  * together with a reviewed migration and leaves every other index untouched.
  */
 export const MANAGED_RELEASE_OPERATIONAL_INDEXES: readonly string[] = [
+  "jobs_metrics_kind_status_idx",
+  "jobs_webhook_dispatch_receipt_idx",
   "ilert_alert_events_canary_observation_idx",
 ];
 const MANAGED_RELEASE_LOCK_WAIT_MS = 60_000;
@@ -369,18 +389,16 @@ function hasExpectedDefinition(
   index: OperationalIndex,
   definition: string,
 ): boolean {
-  const normalized = definition
-    .toLowerCase()
+  const normalize = (value: string) => value
     .replace(/["()]/gu, "")
-    .replace(/\s+/gu, " ");
-  for (const fragment of index.definitionFragments) {
-    const expected = fragment
-      .toLowerCase()
-      .replace(/["()]/gu, "")
-      .replace(/\s+/gu, " ");
-    if (!normalized.includes(expected)) return false;
-  }
-  return true;
+    .replace(/\s+/gu, " ")
+    .trim();
+  const normalized = normalize(definition);
+  if (index.definitionSuffix &&
+      (!normalized.startsWith(`CREATE INDEX ${index.name} `) ||
+       !normalized.endsWith(normalize(index.definitionSuffix)))) return false;
+  const comparable = normalized.toLowerCase();
+  return index.definitionFragments.every((fragment) => comparable.includes(normalize(fragment).toLowerCase()));
 }
 
 async function main(): Promise<void> {

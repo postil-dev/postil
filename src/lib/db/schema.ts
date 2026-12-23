@@ -2196,6 +2196,10 @@ export const jobs = pgTable(
   },
   (t) => [
     index("jobs_claim_idx").on(t.status, t.runAfter),
+    index("jobs_metrics_kind_status_idx").on(t.kind, t.status),
+    index("jobs_webhook_dispatch_receipt_idx")
+      .on(sql`(${t.payload}->>'deliveryId')`, t.status)
+      .where(sql`${t.kind} = 'webhook-dispatch' AND ${t.status} IN ('queued', 'running', 'failed')`),
     index("jobs_running_locked_at_idx")
       .on(t.lockedAt)
       .where(sql`${t.status} = 'running'`),
