@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
 import { createCheckRun, GitHubHttpError } from "@/lib/github/checks";
@@ -67,6 +68,25 @@ function claimBudgetedJob(
  */
 describe("claim poll pacing", () => {
   const state = { idleDelayMs: 4_000, pollIntervalMs: 1_000, idlePollMaxMs: 900_000 };
+
+  test("hosted idle backoff stays within one heartbeat interval before jitter", () => {
+    const { env } = Bun.TOML.parse(readFileSync("fly.toml", "utf8")) as {
+      env: Record<string, string>;
+    };
+    const pollIntervalMs = Number(env.WORKER_POLL_INTERVAL_MS);
+    const idlePollMaxMs = Number(env.WORKER_IDLE_POLL_MAX_MS);
+    const heartbeatMs = Number(env.WORKER_HEARTBEAT_INTERVAL_MS);
+    let idleDelayMs = pollIntervalMs;
+    let elapsedMs = 0;
+    // A quiet ten minutes should need at most 25 claim attempts per worker.
+    for (let attempt = 0; attempt < 25 && elapsedMs < 600_000; attempt++) {
+      const next = nextClaimPollDelay("empty", { idleDelayMs, pollIntervalMs, idlePollMaxMs });
+      expect(next.sleepMs).toBeLessThanOrEqual(heartbeatMs);
+      elapsedMs += next.sleepMs;
+      idleDelayMs = next.idleDelayMs;
+    }
+    expect(elapsedMs).toBeGreaterThanOrEqual(600_000);
+  });
 
   test("a deferred claim holds the base interval and leaves the idle delay alone", () => {
     expect(nextClaimPollDelay("deferred", state)).toEqual({
