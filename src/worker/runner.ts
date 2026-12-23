@@ -122,6 +122,13 @@ export const WEB_PROCESSABLE_JOB_KINDS = [
   REVIEW_FEEDBACK_RECONCILIATION_JOB_KIND,
 ] as const;
 
+// Background drains can run in either process group, outside the worker's
+// shutdown tracking. Only a dedicated claim loop can abort and requeue a
+// hosted review before a rolling restart leaves it waiting for the watchdog.
+const MANAGED_DRAIN_JOB_KINDS = WEB_PROCESSABLE_JOB_KINDS.filter(
+  (kind) => kind !== "review" && kind !== FEEDBACK_REVIEW_JOB_KIND,
+);
+
 export const PROCESSABLE_JOB_KINDS = [
   ...WEB_PROCESSABLE_JOB_KINDS,
   "gate-enforcement-sweep",
@@ -512,8 +519,11 @@ export async function drainQueueOnce(
     );
   });
 
+  const drainKinds = optionalEnv("POSTIL_MANAGED_RELEASE") === "1"
+    ? MANAGED_DRAIN_JOB_KINDS
+    : WEB_PROCESSABLE_JOB_KINDS;
   while (drained < maxJobs && Date.now() < deadlineAt) {
-    const job = await claimJob(getPool(), workerId, WEB_PROCESSABLE_JOB_KINDS, {
+    const job = await claimJob(getPool(), workerId, drainKinds, {
       excludePrivateWorkerRehearsals: true,
     });
     if (!job) break;
