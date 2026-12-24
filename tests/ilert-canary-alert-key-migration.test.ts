@@ -381,7 +381,8 @@ describeDb("iLert canary alert key migration", () => {
     const jobStateIndex = "jobs_metrics_kind_status_idx";
     const webhookIndex = "jobs_webhook_dispatch_receipt_idx";
     const pollIndex = "reviews_feedback_poll_idx";
-    const managedIndexes = [jobStateIndex, webhookIndex, pollIndex, canaryIndex];
+    const pendingIndex = "webhook_deliveries_pending_received_idx";
+    const managedIndexes = [jobStateIndex, webhookIndex, pollIndex, pendingIndex, canaryIndex];
     await client!.query(`DROP INDEX "${jobStateIndex}", "${webhookIndex}"`);
     // A narrower index with the same keys must not count as the reviewed index.
     await client!.query(`CREATE INDEX "${jobStateIndex}" ON jobs (kind, status) WHERE status = 'done'`);
@@ -391,10 +392,22 @@ describeDb("iLert canary alert key migration", () => {
     expect(await indexIdentity(client!, jobStateIndex)).toEqual(wrongIndex);
     await client!.query(`DROP INDEX "${jobStateIndex}"`);
 
+    await client!.query(`DROP INDEX "${pendingIndex}"`);
+    await client!.query(`CREATE INDEX "${pendingIndex}" ON webhook_deliveries (received_at)
+      WHERE completed_at IS NOT NULL`);
+    await expect(ensureOperationalIndexes(pool!, { managedRelease: true }))
+      .rejects.toThrow(`operational index ${pendingIndex} has an unexpected definition`);
+    await client!.query(`DROP INDEX "${pendingIndex}"`);
+
     expect(MANAGED_RELEASE_OPERATIONAL_INDEXES).toEqual(managedIndexes);
     expect(await ensureOperationalIndexes(pool!, { managedRelease: true })).toEqual(managedIndexes);
     expect(await indexIdentity(client!, jobStateIndex)).toMatchObject({ unique: false, valid: true });
     expect(await indexIdentity(client!, webhookIndex)).toMatchObject({ unique: false, valid: true });
+    expect(await indexIdentity(client!, pendingIndex)).toMatchObject({ unique: false, valid: true });
+    const pending = await client!.query<{ definition: string }>(
+      "SELECT pg_get_indexdef($1::regclass) AS definition", [`public.${pendingIndex}`],
+    );
+    expect(pending.rows[0]?.definition).toContain("(received_at) WHERE (completed_at IS NULL)");
     const poll = await indexIdentity(client!, pollIndex);
     expect(poll).toMatchObject({ unique: false, valid: true });
     const definition = await client!.query<{ definition: string }>(
