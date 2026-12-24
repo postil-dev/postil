@@ -11,6 +11,7 @@ let privateMonitorHeartbeatDeliveryAge = "30";
 let getPoolCalls = 0;
 let queryCalls = 0;
 let lastMetricsSql = "";
+let webhookEvents: Array<{ event: string; count: string }> = [];
 let simulateProductionPool = false;
 let simulatedQueryDurationMs = 0;
 let simulatedActiveQueries = 0;
@@ -89,6 +90,10 @@ beforeEach(() => {
   getPoolCalls = 0;
   queryCalls = 0;
   lastMetricsSql = "";
+  webhookEvents = [
+    { event: "issues", count: "2" },
+    { event: "pull_request", count: "7" },
+  ];
   simulateProductionPool = false;
   simulatedQueryDurationMs = 0;
   simulatedActiveQueries = 0;
@@ -132,7 +137,6 @@ function queryResponse(text: string): {
           reviews_queued_24h: "6",
           reviews_started_24h: "3",
           reviews_finished_24h: "2",
-          webhook_deliveries_24h: "9",
           webhook_pending: "2",
           oldest_webhook_pending_age_seconds: "75",
           webhook_recovery_requests: "8",
@@ -173,12 +177,7 @@ function queryResponse(text: string): {
     sql.includes("FROM webhook_deliveries") &&
     sql.includes("GROUP BY event")
   ) {
-    return {
-      rows: [
-        { event: "issues", count: "2" },
-        { event: "pull_request", count: "7" },
-      ],
-    };
+    return { rows: webhookEvents };
   }
   if (sql.includes("FROM jobs") && sql.includes("GROUP BY kind, status")) {
     return {
@@ -465,6 +464,21 @@ describe("/api/metrics", () => {
       "postil_monitor_heartbeat_delivery_age_seconds 2147483647",
     );
     expect(text).toContain("postil_monitor_heartbeat_delivery_fresh 0");
+  });
+
+  test("uses the event breakdown for the delivery total without recounting the day", async () => {
+    webhookEvents = [{ event: "push", count: "11" }];
+    const text = await (await GET(metricsRequest())).text();
+    expect(text).toContain("postil_webhook_deliveries_24h 11\n");
+    expect(text).toContain('postil_webhook_deliveries_24h_by_event{event="push"} 11');
+    expect(lastMetricsSql).not.toContain("AS webhook_deliveries_24h");
+  });
+
+  test("reports zero deliveries for an empty event breakdown", async () => {
+    webhookEvents = [];
+    const text = await (await GET(metricsRequest())).text();
+    expect(text).toContain("postil_webhook_deliveries_24h 0\n");
+    expect(text).not.toContain("postil_webhook_deliveries_24h_by_event{");
   });
 
   test("excludes deliveries whose dispatch jobs all terminally failed from pending age", async () => {
