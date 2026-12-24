@@ -113,6 +113,40 @@ describeDb("watchdog stuck-review kill", () => {
     return Number(row.rows[0]!.id);
   }
 
+  test("managed drains recover abandoned work and leave both feedback scans to the worker", async () => {
+    const repo = await seedRepo();
+    await pool.query(
+      `WITH review AS (
+         INSERT INTO reviews (repository_id, pr_number, head_sha, base_sha, status,
+                              source_github_installation_id, finished_at)
+         VALUES ($1, 1, 'head', 'base', 'completed', 42, now()) RETURNING id
+       )
+       INSERT INTO finding_publications
+         (review_id, finding_id, stable_identity, initial_state, current_state, github_comment_id)
+       SELECT id, 'finding', true, 'inline', 'inline', '123' FROM review`, [repo],
+    );
+    await pool.query(
+      `INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at, locked_by)
+       VALUES ('webhook-dispatch', '{}', 'running', 1, 5, now() - interval '1 hour', 'gone')`,
+    );
+    const queued = async () => (await pool.query(
+      `SELECT kind FROM jobs WHERE status = 'queued'
+         AND kind IN ('webhook-dispatch', 'finding-feedback-reconciliation', 'review-feedback-reconciliation')
+       ORDER BY kind`,
+    )).rows.map(row => row.kind);
+    await pool.query("UPDATE review_feedback_control SET mode = 'enabled' WHERE id = 1");
+    try {
+      await watchdogPass(new Date(), { scheduleFeedback: false });
+      expect(await queued()).toEqual(["webhook-dispatch"]);
+      await watchdogPass();
+      expect(await queued()).toEqual([
+        "finding-feedback-reconciliation", "review-feedback-reconciliation", "webhook-dispatch",
+      ]);
+    } finally {
+      await pool.query("UPDATE review_feedback_control SET mode = 'disabled' WHERE id = 1");
+    }
+  });
+
   async function reviewStatus(reviewId: number): Promise<string> {
     const row = await pool.query<{ status: string }>("SELECT status FROM reviews WHERE id = $1", [
       reviewId,
