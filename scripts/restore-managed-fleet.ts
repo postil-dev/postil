@@ -381,13 +381,18 @@ try {
  const uptime=Number(fs.readFileSync("/proc/uptime","utf8").split(" ")[0]);
  if(!Number.isFinite(uptime)||uptime<=0)throw Error();
  const startedAt=Date.now()-uptime*1000+Number(ticks)*1000/hz,prefix=os.hostname()+"-"+pid+"-";
- c=new Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:1000,
+ c=new Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:1000,query_timeout:1000,
   options:"-c default_transaction_read_only=on -c statement_timeout=750ms -c lock_timeout=100ms"});
  await c.connect();
  // Observe a full managed-worker heartbeat interval (30 seconds), since the
  // other worker can overwrite the singleton row before this probe starts.
  for(let n=0;n<40;n++){
-  const r=(await c.query({text:"SELECT instance_id,extract(epoch FROM observed_at)*1000 AS observed_ms,extract(epoch FROM clock_timestamp()-observed_at) AS age FROM service_heartbeats WHERE component='worker'",query_timeout:1000})).rows[0];
+  // End the transaction before sleeping so the next heartbeat has a fresh clock.
+  await c.query("BEGIN READ ONLY; SET LOCAL statement_timeout=750; SET LOCAL lock_timeout=100");
+  let r;
+  try {
+    r=(await c.query({text:"SELECT instance_id,extract(epoch FROM observed_at)*1000 AS observed_ms,extract(epoch FROM clock_timestamp()-observed_at) AS age FROM service_heartbeats WHERE component='worker'",query_timeout:1000})).rows[0];
+  } finally {await c.query("ROLLBACK");}
   if(r&&r.instance_id.startsWith(prefix)&&Number(r.observed_ms)>=startedAt&&Number(r.age)>=0&&Number(r.age)<=45&&started()===ticks){ready=true;break}
   if(n<39)await Bun.sleep(1000);
  }

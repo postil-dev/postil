@@ -24,7 +24,13 @@ export const remoteReviewProgram = String.raw`(async () => {
   const db=new Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:3000,query_timeout:500,
     options:'-c default_transaction_read_only=on -c statement_timeout=500ms -c lock_timeout=100ms'});
   await db.connect();
-  const read=async(query,args)=>{if(end-Date.now()<1000)throw Error('acceptance deadline');return(await db.query(query,args)).rows;};
+  // Poolers can ignore startup options. Release each transaction before GitHub calls.
+  const read=async(query,args)=>{
+    if(end-Date.now()<1000)throw Error('acceptance deadline');
+    await db.query('BEGIN READ ONLY; SET LOCAL statement_timeout=500; SET LOCAL lock_timeout=100');
+    try{return(await db.query(query,args)).rows;}
+    finally{await db.query('ROLLBACK');}
+  };
   const owner=await read(
     'SELECT i.github_installation_id AS installation, i.suspended, r.github_repo_id AS repo_id, r.enabled, r.full_name FROM repositories r JOIN installations i ON i.id=r.installation_id WHERE r.full_name=$1',
     [input.repository]);

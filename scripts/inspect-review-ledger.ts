@@ -18,7 +18,9 @@ export async function readAttemptReceipts(args: string[]): Promise<void> {
     options: "-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=250" });
   try {
     await client.connect();
+    await client.query("BEGIN READ ONLY; SET LOCAL statement_timeout=5000; SET LOCAL lock_timeout=250");
     const result = await client.query(readAttemptReceiptPageSql, [args[1]]);
+    await client.query("ROLLBACK");
     const output = JSON.stringify({ rows: result.rows });
     if (Buffer.byteLength(output) > 65536) throw new Error("receipt page exceeds response bound");
     console.log(output);

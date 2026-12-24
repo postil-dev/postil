@@ -43,9 +43,23 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
       expect(options.query_timeout).toBe(500);
     }
     async connect() {}
-    async end() {}
+    protectedRead = false;
+    async end() { expect(this.protectedRead).toBe(false); }
     async query(query: string, args: unknown[] = []) {
-      if (/^(BEGIN|COMMIT|ROLLBACK)/.test(query)) return { rows: [] };
+      // A pooled endpoint may ignore client startup options.
+      if (query.startsWith("BEGIN")) {
+        expect(this.protectedRead).toBe(false);
+        expect(query).toContain("BEGIN READ ONLY");
+        expect(query).toContain("SET LOCAL statement_timeout=500");
+        expect(query).toContain("SET LOCAL lock_timeout=100");
+        this.protectedRead = true;
+        return { rows: [] };
+      }
+      if (query === "ROLLBACK") {
+        this.protectedRead = false;
+        return { rows: [] };
+      }
+      expect(this.protectedRead).toBe(true);
       if (query.startsWith("SELECT i.github_installation_id")) return { rows: [{
         installation: 9, suspended: false, repo_id: 10, enabled: true, full_name: input.repository,
       }] };
