@@ -611,7 +611,7 @@ export async function completeExpectedCheckRun(
     repoFullName,
     expected,
     signal,
-    expected.name === GATE_CHECK_NAME,
+    expected.name === GATE_CHECK_NAME || expected.name === ADVISORY_CHECK_NAME,
   );
   assertCompletedCheckRun(run, expected, { title, summary });
 }
