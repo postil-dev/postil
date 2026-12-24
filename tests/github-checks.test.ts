@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import {
   addCommentReaction,
+  AmbiguousCheckRunCreationError,
   comparePullRequestSnapshotTimes,
   completeExpectedCheckRun,
   createCheckRun,
@@ -537,6 +538,54 @@ describe("pull-request review context", () => {
 });
 
 describe("check-run creation", () => {
+  test("a pre-cancelled create makes no GitHub requests or ambiguous cleanup", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let calls = 0;
+    globalThis.fetch = (async (_input): Promise<Response> => {
+      calls++;
+      throw controller.signal.reason;
+    }) as typeof fetch;
+    await expect(createCheckRun("token", "octo/repo", "postil/review", "head", {
+      signal: controller.signal, externalId: "postil:r:review",
+    })).rejects.toBe(controller.signal.reason);
+    expect(calls).toBe(0);
+  });
+
+  for (const [creation, lookup, expected] of [
+    [503, 200, "create=http_503 lookup=no_match"],
+    [502, 403, "create=http_502 lookup=http_403"],
+    [201, 200, "create=invalid_response lookup=no_match"],
+    [0, 200, "create=transport lookup=no_match"],
+    [0, 0, "create=transport lookup=invalid_response"],
+  ] as const) {
+    test(`keeps safe evidence for ambiguous check creation ${expected}`, async () => {
+      const methods: string[] = [];
+      globalThis.fetch = (async (_input, init) => {
+        methods.push(String(init?.method));
+        if (init?.method === "POST") {
+          if (creation === 0) throw new TypeError("private");
+          return Response.json({ message: "private" }, { status: creation });
+        }
+        if (!lookup) return Response.json({ private: true });
+        return Response.json({ total_count: 0, check_runs: [], message: "private" }, { status: lookup });
+      }) as typeof fetch;
+      const error = await createCheckRun("token", "octo/repo", "postil/review", "head", {
+        externalId: "postil:r:review",
+      }).catch((err) => err);
+      expect(error).toBeInstanceOf(AmbiguousCheckRunCreationError);
+      expect(error.message).toContain(expected);
+      expect(error.message).not.toContain("private");
+      expect(methods).toEqual(["POST", "GET"]);
+    });
+  }
+
+  test("incomplete listings cannot establish absence", async () => {
+    globalThis.fetch = (async (_input) => Response.json({ total_count: 1, check_runs: [] })) as typeof fetch;
+    await expect(findCheckRunByExternalId("token", "octo/repo", "head", "postil/review", "postil:r:review"))
+      .rejects.toThrow("incomplete");
+  });
+
   test("publishes the exact review URL with the initial gate", async () => {
     let body: Record<string, unknown> | undefined;
     globalThis.fetch = (async (_input, init) => {
@@ -557,13 +606,13 @@ describe("check-run creation", () => {
     });
   });
 
-  test("forwards a bounded caller cancellation signal", async () => {
+  test("reconciles a request cancelled during the POST", async () => {
     const controller = new AbortController();
-    controller.abort();
     const requestSignals: AbortSignal[] = [];
     globalThis.fetch = (async (_input, init) => {
       const requestSignal = init?.signal as AbortSignal | undefined;
       if (requestSignal) requestSignals.push(requestSignal);
+      controller.abort();
       if (requestSignal?.aborted) throw requestSignal.reason;
       return Response.json({ id: 1 });
     }) as typeof fetch;
@@ -575,6 +624,7 @@ describe("check-run creation", () => {
       }),
     ).rejects.toBeDefined();
     expect(requestSignals[0]?.aborted).toBe(true);
+    expect(requestSignals[1]?.aborted).toBe(false);
   });
 
   test("reconciles an ambiguous create by external id", async () => {

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
-import { createCheckRun, GitHubHttpError } from "@/lib/github/checks";
+import { createCheckRun, findCheckRunByExternalId, GitHubHttpError } from "@/lib/github/checks";
 import { readGitHubReviewFeedback } from "@/lib/github/publication-threads";
 
 import type { Pool } from "pg";
@@ -1402,6 +1402,23 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 
 
 describe("GitHub rate-limit finite runner handoff", () => {
+  test("cleanup respects the latest nested reset without refunding attempts", async () => {
+    const reset = new Date(Date.now() + 600_000);
+    cleanupRun = async () => {
+      throw new AggregateError([
+        new AggregateError([new GitHubHttpError(429, "limited", reset)]),
+        new GitHubHttpError(403, "limited", new Date(Date.now() + 90_000)),
+        new GitHubHttpError(403, "permission denied"),
+        new GitHubHttpError(429, "bad reset", new Date(NaN)),
+        new Error("lookup incomplete"),
+      ]);
+    };
+    await runClaimedJob({ ...reviewJob(207), kind: "check-run-cleanup" }, "rate-worker", "worker");
+    expect(failureDeadlines).toEqual([reset]);
+    expect(attemptPreservations).toEqual([undefined]);
+    expect(retriedIndefinitely).toEqual([]);
+  });
+
   for (const kind of ["review", "review-feedback"] as const) {
     test(`${kind} passes the real rejected check deadline to failJob`, async () => {
       const originalFetch = globalThis.fetch;
@@ -1525,7 +1542,7 @@ describe("GitHub rate-limit finite runner handoff", () => {
 });
 
 
-for (const kind of ["review", "review-feedback"] as const) {
+for (const kind of ["review", "review-feedback", "check-run-cleanup"] as const) {
   const retainedSqlTest = process.env.POSTIL_TEST_DATABASE_URL && process.env.POSTIL_KEEP_TEST_DATABASE === "1" ? test : test.skip;
   retainedSqlTest(`GitHub rate-limit ${kind} pipeline persists the rejected check deadline through runner into PostgreSQL`, async () => {
     const db = await createEphemeralDatabase("rate_runner");
@@ -1543,6 +1560,13 @@ for (const kind of ["review", "review-feedback"] as const) {
           "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset),
         } });
       }) as unknown as typeof fetch;
+      cleanupRun = async () => {
+        try {
+          await findCheckRunByExternalId(crypto.randomUUID(), "octo/repo", "a".repeat(40), "postil/review", "postil:synthetic:review");
+        } catch (error) {
+          throw new AggregateError([error], "check-run cleanup remains incomplete");
+        }
+      };
       reviewRun = async () => {
         await createCheckRun(crypto.randomUUID(), "octo/repo", "postil/review", "a".repeat(40), {
           externalId: "postil:synthetic:review",
