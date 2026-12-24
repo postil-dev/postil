@@ -262,8 +262,11 @@ mock.module("@/lib/queue", () => ({
   },
 }));
 
+const feedbackScheduling: boolean[] = [];
 mock.module("@/worker/watchdog", () => ({
-  watchdogPass: async () => undefined,
+  watchdogPass: async (_now?: Date, { scheduleFeedback = true } = {}) => {
+    feedbackScheduling.push(scheduleFeedback);
+  },
 }));
 
 mock.module("@/lib/github/webhook-handler", () => ({
@@ -403,6 +406,7 @@ function reviewJob(id: number): ClaimedJob {
 }
 
 beforeEach(() => {
+  feedbackScheduling.length = 0;
   Object.assign(process.env, OLD_ENV);
   jobs.length = 0;
   completed.length = 0;
@@ -668,6 +672,7 @@ describe("drainQueueOnce", () => {
   test("leaves managed review claims to workers that drain on shutdown", async () => {
     process.env.POSTIL_MANAGED_RELEASE = "1";
     await drainQueueOnce("managed-drain", { maxJobs: 1 });
+    expect(feedbackScheduling).toEqual([false]);
     expect(claimCapabilities).toEqual([
       WEB_PROCESSABLE_JOB_KINDS.filter(
         (kind) => kind !== "review" && kind !== "review-feedback",
@@ -681,6 +686,7 @@ describe("drainQueueOnce", () => {
   test("claims only job kinds implemented by this web release", async () => {
     delete process.env.POSTIL_MANAGED_RELEASE;
     expect(await drainQueueOnce("capability-drain", { maxJobs: 1 })).toBe(0);
+    expect(feedbackScheduling).toEqual([true]);
     expect(claimCapabilities).toEqual([
       [
         "webhook-dispatch",

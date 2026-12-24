@@ -513,13 +513,16 @@ export async function drainQueueOnce(
   const workerId = `${label}-${hostname()}-${process.pid}`;
   let drained = 0;
 
-  await watchdogPass().catch((err) => {
+  // Managed workers already poll for feedback on a timer. A webhook burst
+  // still needs abandoned-job recovery, but should not repeat those scans.
+  const managed = optionalEnv("POSTIL_MANAGED_RELEASE") === "1";
+  await watchdogPass(undefined, { scheduleFeedback: !managed }).catch((err) => {
     console.error(
       `[${label}] watchdog pass failed before drain: ${redactSecrets(err)}`,
     );
   });
 
-  const drainKinds = optionalEnv("POSTIL_MANAGED_RELEASE") === "1"
+  const drainKinds = managed
     ? MANAGED_DRAIN_JOB_KINDS
     : WEB_PROCESSABLE_JOB_KINDS;
   while (drained < maxJobs && Date.now() < deadlineAt) {

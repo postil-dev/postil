@@ -166,6 +166,7 @@ export async function failStuckReview(
  */
 export async function watchdogPass(
   now = new Date(),
+  { scheduleFeedback = true } = {},
 ): Promise<{ killed: number }> {
   const db = getDb();
   const cutoff = new Date(now.getTime() - REVIEW_DEADLINE_MS);
@@ -327,18 +328,20 @@ export async function watchdogPass(
     throw error;
   } finally { client.release(); }
 
-  const scheduledFeedbackReconciliations = await scheduleFindingFeedbackReconciliationJobs(
-    pool,
-    now,
-    findingFeedbackDigestPeriodEnd(now),
-  );
-  await scheduleReviewFeedbackReconciliationJobs(pool, now);
+  if (scheduleFeedback) {
+    const scheduledFeedbackReconciliations = await scheduleFindingFeedbackReconciliationJobs(
+      pool,
+      now,
+      findingFeedbackDigestPeriodEnd(now),
+    );
+    await scheduleReviewFeedbackReconciliationJobs(pool, now);
+    if (scheduledFeedbackReconciliations > 0) {
+      console.log(`[finding feedback] scheduled=${scheduledFeedbackReconciliations}`);
+    }
+  }
   await expireDiagnostics().catch(() => {
     console.error("diagnostic archive expiry failed");
   });
-  if (scheduledFeedbackReconciliations > 0) {
-    console.log(`[finding feedback] scheduled=${scheduledFeedbackReconciliations}`);
-  }
 
   await reconcileOperatorAlertDeliveries(db);
   const feedbackDigest = await scheduleFindingFeedbackDigest(db, now);
