@@ -214,10 +214,28 @@ async function attempt(adapter: Adapter, runId: number, number: number): Promise
 function artifactName(runId: number, attemptNumber: number): string {
   return `postil-fleet-recovery-${runId}-${attemptNumber}`;
 }
-async function artifacts(adapter: Adapter, runId: number): Promise<any[]> {
+async function artifacts(adapter: Adapter, runId: number, upload?: Manifest): Promise<any[]> {
   const entries: any[] = [];
   for (let page = 1; page <= 100; page++) {
-    const result = await github(adapter, `actions/runs/${runId}/artifacts?per_page=100&page=${page}`);
+    const endpoint = `actions/runs/${runId}/artifacts?per_page=100&page=${page}`;
+    let result = await github(adapter, endpoint);
+    // Right after upload the first page can expose the row before the count
+    // or vice versa. Never combine snapshots or wait on recovery history.
+    if (page === 1 && upload) {
+      const name = artifactName(runId, upload.attempt);
+      for (const delay of [1000, 2000, 4000]) {
+        const rows = result.artifacts;
+        if (!Array.isArray(rows)) break;
+        const empty = rows.length === 0 && (result.total_count === 0 || result.total_count === 1);
+        const early = result.total_count === 0 && rows.length === 1 && rows[0]?.name === name &&
+          rows[0].expired === false && rows[0].workflow_run?.id === runId &&
+          rows[0].workflow_run.head_sha === upload.workflowHead;
+        if (!empty && !early) break;
+        await adapter.pause(delay);
+        result = await github(adapter, endpoint);
+      }
+      if (result.total_count === 1 && result.artifacts?.length === 0) fail("artifact enumeration is incomplete");
+    }
     if (!Number.isSafeInteger(result.total_count) || !Array.isArray(result.artifacts)) fail("artifact enumeration is incomplete");
     entries.push(...result.artifacts);
     if (entries.length >= result.total_count) {
@@ -227,9 +245,9 @@ async function artifacts(adapter: Adapter, runId: number): Promise<any[]> {
   }
   fail("artifact enumeration exceeded finite limit");
 }
-async function download(adapter: Adapter, runId: number, number: number): Promise<Manifest | null> {
+async function download(adapter: Adapter, runId: number, number: number, upload?: Manifest): Promise<Manifest | null> {
   const name = artifactName(runId, number);
-  const found = (await artifacts(adapter, runId)).filter(item => item.name === name);
+  const found = (await artifacts(adapter, runId, upload)).filter(item => item.name === name);
   if (found.length === 0) return null;
   if (found.length !== 1 || found[0].expired || found[0].workflow_run?.id !== runId)
     fail("artifact provenance is ambiguous");
@@ -506,6 +524,13 @@ async function command(argv: string[], timeoutMs: number, input?: string): Promi
   } finally { clearTimeout(timer); if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; } }
 }
 
+export async function validateReadback(adapter: Adapter, local: Manifest): Promise<void> {
+  const admitted = await download(adapter, local.runId, local.attempt, local);
+  if (!admitted || canonical(local) !== canonical(admitted)) fail("manifest readback differs");
+  const historical = await attempt(adapter, local.runId, local.attempt);
+  if (historical.head_sha !== local.workflowHead) fail("manifest workflow head differs");
+}
+
 async function main() {
   const mode = process.argv[2];
   const temporaryDirectory = process.env.RUNNER_TEMP;
@@ -538,10 +563,8 @@ async function main() {
   }
   if (mode === "validate") {
     const local = validateManifest(json(readFileSync(join(temporaryDirectory, "manifest.json"), "utf8")));
-    const admitted = await download(adapter, runId, attemptNumber);
-    if (!admitted || canonical(local) !== canonical(admitted)) fail("manifest readback differs");
-    const historical = await attempt(adapter, runId, attemptNumber);
-    if (historical.head_sha !== local.workflowHead) fail("manifest workflow head differs");
+    if (local.runId !== runId || local.attempt !== attemptNumber) fail("manifest run or attempt differs");
+    await validateReadback(adapter, local);
     return;
   }
   const manifest = mode === "same-job" ? validateManifest(json(readFileSync(join(temporaryDirectory, "manifest.json"), "utf8"))) :
