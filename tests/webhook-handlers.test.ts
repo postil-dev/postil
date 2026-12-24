@@ -1504,7 +1504,7 @@ describeDb("webhook handler behaviour", () => {
     expect(jobs.rows).toEqual([{ headSha: "new-head" }]);
   });
 
-  test("non-newer contradictory refs fail closed with bounded equal-time retries", async () => {
+  test("equal-time contradictions retry but matching draft edits finish once", async () => {
     const orgId = await seedOrg();
     const cases = [
       {
@@ -1531,9 +1531,28 @@ describeDb("webhook handler behaviour", () => {
         liveUpdatedAt: "2026-08-24T12:34:56.100Z",
         expectedAttempts: 3,
       },
+      {
+        name: "matching-draft",
+        installationId: 261,
+        githubRepoId: 7889,
+        eventUpdatedAt: "2026-08-24T12:34:56Z",
+        liveUpdatedAt: "2026-08-24T12:34:56Z",
+        eventDraft: true,
+        expectedAttempts: 1,
+      },
+      {
+        name: "draft-disagreement",
+        installationId: 262,
+        githubRepoId: 7890,
+        eventUpdatedAt: "2026-08-24T12:34:56Z",
+        liveUpdatedAt: "2026-08-24T12:34:56Z",
+        eventDraft: false,
+        expectedAttempts: 3,
+      },
     ];
 
     for (const item of cases) {
+      const draftEdit = item.eventDraft !== undefined;
       const installation = await seedInstallation(orgId, item.installationId);
       await seedRepo(
         installation,
@@ -1543,9 +1562,9 @@ describeDb("webhook handler behaviour", () => {
       pullRequestReviewContext = {
         open: true,
         merged: false,
-        headSha: "live-head",
+        headSha: draftEdit ? "event-head" : "live-head",
         baseSha: "base",
-        draft: false,
+        draft: draftEdit,
         updatedAt: item.liveUpdatedAt,
       };
       const deliveryId = `delivery-ref-${item.name}`;
@@ -1554,7 +1573,7 @@ describeDb("webhook handler behaviour", () => {
           await post(
             "pull_request",
             {
-              action: "synchronize",
+              action: draftEdit ? "edited" : "synchronize",
               installation: { id: item.installationId },
               repository: {
                 id: item.githubRepoId,
@@ -1563,6 +1582,7 @@ describeDb("webhook handler behaviour", () => {
               },
               pull_request: {
                 number: 15,
+                draft: item.eventDraft,
                 head: { sha: "event-head" },
                 base: { sha: "base" },
                 updated_at: item.eventUpdatedAt,
@@ -1573,7 +1593,7 @@ describeDb("webhook handler behaviour", () => {
         ).status,
       ).toBe(200);
 
-      if (item.name === "equal") {
+      if (item.expectedAttempts === 3) {
         await runPendingWebhookDispatch(deliveryId, "webhook-ref-equal-second");
         await runPendingWebhookDispatch(deliveryId, "webhook-ref-equal-terminal");
       }

@@ -677,6 +677,12 @@ async function handlePullRequest(
       return;
     }
   } else if (!live.open || live.merged || live.draft) {
+    // An edit can leave a draft unchanged. Only retry if the snapshots may disagree.
+    if (
+      action === "edited" && pr.draft === true && live.open && !live.merged && live.draft &&
+      headSha && headSha === live.headSha && baseSha && baseSha === live.baseSha &&
+      comparePullRequestSnapshotTimes(pr.updated_at, live.updatedAt) === "equal"
+    ) return;
     ignoreOrRetryContradictoryPullRequestSnapshot(
       repo.full_name,
       pr.number,
