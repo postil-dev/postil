@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
-import { authenticate, captureManifest, restore, workerReady, validateCallerEvent, validateManifest, recoveryFailureDiagnostic, recoveryCommandFailure, type Adapter, type Manifest } from "../scripts/restore-managed-fleet";
+import { validateReadback, authenticate, captureManifest, restore, workerReady, validateCallerEvent, validateManifest, recoveryFailureDiagnostic, recoveryCommandFailure, type Adapter, type Manifest } from "../scripts/restore-managed-fleet";
 
 const sourceSha = "a".repeat(40), targetSha = "b".repeat(40), head = "c".repeat(40);
 process.env.METRICS_API_KEY = "fixture-only";
@@ -386,6 +386,57 @@ describe("durable managed fleet recovery", () => {
     changed(state, ["a0"]);
     await expect(restore(fake(state), manifest, independent)).resolves.toBe("superseded");
     expect(state.calls).not.toContain("flyctl machine update");
+  });
+
+  test("only fresh upload validation waits for the artifact count and list to converge", async () => {
+    for (const lag of [0, 1, 2, 3, 4]) {
+      const { machines, manifest } = fixture();
+      const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [] };
+      const adapter = fake(state);
+      const command = adapter.command;
+      let reads = 0;
+      const delays: number[] = [];
+      adapter.pause = async ms => { delays.push(ms); };
+      adapter.command = async (...args) => {
+        const raw = await command(...args);
+        if (!args[0][2]?.includes("/artifacts?") || ++reads > lag) return raw;
+        return JSON.stringify({ total_count: 0, artifacts: JSON.parse(raw).artifacts });
+      };
+      if (lag <= 3) await validateReadback(adapter, manifest);
+      else await expect(validateReadback(adapter, manifest)).rejects.toThrow("artifact enumeration changed");
+      expect(delays).toEqual([1000, 2000, 4000].slice(0, lag));
+      expect(reads).toBe(Math.min(4, lag + 1));
+      expect(state.calls.filter(c => c.startsWith("gh run download"))).toHaveLength(lag <= 3 ? 1 : 0);
+      expect(state.calls.some(c => c.startsWith("flyctl"))).toBe(false);
+    }
+  });
+
+  test("fresh readback retries an absent row but never retries untrusted metadata or recovery", async () => {
+    for (const scenario of ["empty", "count-first", "expired", "duplicate", "wrong-head", "recovery"] as const) {
+      const { machines, manifest } = fixture();
+      const state: State = { machines, secrets: structuredClone(secrets), manifest, calls: [],
+        expiredArtifact: scenario === "expired", duplicateArtifact: scenario === "duplicate" };
+      if (scenario === "wrong-head") state.artifactHead = "0".repeat(40);
+      const adapter = fake(state);
+      const command = adapter.command;
+      let reads = 0;
+      adapter.command = async (...args) => {
+        const raw = await command(...args);
+        if (!args[0][2]?.includes("/artifacts?") || ++reads > 1) return raw;
+        if (scenario === "empty" || scenario === "count-first")
+          return JSON.stringify({ total_count: Number(scenario === "count-first"), artifacts: [] });
+        return JSON.stringify({ total_count: 0, artifacts: JSON.parse(raw).artifacts });
+      };
+      if (scenario === "empty" || scenario === "count-first") {
+        await validateReadback(adapter, manifest);
+        expect(reads).toBe(2);
+      } else {
+        const check = scenario === "recovery" ? authenticate(adapter, manifest, same) : validateReadback(adapter, manifest);
+        await expect(check).rejects.toThrow("artifact enumeration changed");
+        expect(reads).toBe(1);
+        expect(state.calls).not.toContain("gh run download");
+      }
+    }
   });
 
   test("transient artifact download failures are retried for the manifest read-back", async () => {

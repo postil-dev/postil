@@ -213,15 +213,36 @@ export async function listPullRequestReviewCommentReactions(
   return reactions;
 }
 
+class InvalidCheckResponse extends Error {}
+
+// Keep the two observations separate. Neither GitHub bodies nor transport
+// messages belong in the persisted failure reason.
+function checkFailureKind(error: unknown): string {
+  if (error instanceof GitHubHttpError) return `http_${error.status}`;
+  if (error instanceof InvalidCheckResponse || error instanceof SyntaxError)
+    return "invalid_response";
+  if (error instanceof Error && error.name === "TimeoutError") return "timeout";
+  if (error instanceof Error && error.name === "AbortError") return "aborted";
+  return "transport";
+}
+
 export class AmbiguousCheckRunCreationError extends Error {
+  readonly retryAt?: Date;
+
   constructor(
     readonly externalId: string,
     cause: unknown,
+    lookupFailure?: unknown,
   ) {
-    super(`GitHub check-run creation is ambiguous for ${externalId}`, {
+    const lookup = lookupFailure === undefined ? "no_match" : checkFailureKind(lookupFailure);
+    super(`GitHub check-run creation is ambiguous for ${externalId} (create=${checkFailureKind(cause)} lookup=${lookup})`, {
       cause,
     });
     this.name = "AmbiguousCheckRunCreationError";
+    if (lookupFailure instanceof GitHubHttpError && lookupFailure.retryAt &&
+        lookupFailure.retryAt.getTime() > Date.now()) {
+      this.retryAt = lookupFailure.retryAt;
+    }
   }
 }
 
@@ -266,6 +287,9 @@ export async function createCheckRun(
   headSha: string,
   options: { signal?: AbortSignal; externalId?: string; detailsUrl?: string } = {},
 ): Promise<number> {
+  // No request could have left this process yet. Once fetch starts even a
+  // cancellation can mean a lost acknowledgement and must be reconciled.
+  options.signal?.throwIfAborted();
   const requestSignal = options.signal
     ? AbortSignal.any([
         options.signal,
@@ -288,8 +312,8 @@ export async function createCheckRun(
       requestSignal,
     );
     const data = (await res.json()) as { id: number };
-    if (!Number.isSafeInteger(data.id)) {
-      throw new Error("GitHub check-run response has no valid id");
+    if (!Number.isSafeInteger(data?.id) || data.id <= 0) {
+      throw new InvalidCheckResponse("GitHub check-run response has no valid id");
     }
     return data.id;
   } catch (error) {
@@ -303,7 +327,9 @@ export async function createCheckRun(
       name,
       options.externalId,
       AbortSignal.timeout(CHECK_RUN_RECONCILE_TIMEOUT_MS),
-    ).catch(() => null);
+    ).catch((lookupError) => {
+      throw new AmbiguousCheckRunCreationError(options.externalId!, error, lookupError ?? new Error());
+    });
     if (reconciled !== null) return reconciled;
     throw new AmbiguousCheckRunCreationError(options.externalId, error);
   }
@@ -342,7 +368,14 @@ export async function findCheckRunByExternalId(
       total_count?: number;
       check_runs?: Array<{ id?: number; external_id?: string; name?: string }>;
     };
-    const runs = Array.isArray(data.check_runs) ? data.check_runs : [];
+    const runs = data?.check_runs;
+    if ((data?.total_count !== undefined && (!Number.isSafeInteger(data.total_count) || data.total_count < 0)) ||
+        !Array.isArray(runs) || runs.some((run) =>
+      typeof run?.id !== "number" || !Number.isSafeInteger(run.id) || run.id <= 0 ||
+      typeof run.name !== "string" || (run.external_id != null && typeof run.external_id !== "string")
+    )) {
+      throw new InvalidCheckResponse("GitHub check-run listing is malformed");
+    }
     const match = runs.find(
       (run) =>
         Number.isSafeInteger(run.id) &&
@@ -353,6 +386,10 @@ export async function findCheckRunByExternalId(
     const totalCount = Number.isSafeInteger(data.total_count)
       ? data.total_count
       : undefined;
+    if (runs.length < CHECK_RUNS_PAGE_SIZE && totalCount !== undefined &&
+        (page - 1) * CHECK_RUNS_PAGE_SIZE + runs.length < totalCount) {
+      throw new InvalidCheckResponse("GitHub check-run listing is incomplete");
+    }
     if (
       runs.length < CHECK_RUNS_PAGE_SIZE ||
       (totalCount !== undefined && page * CHECK_RUNS_PAGE_SIZE >= totalCount)

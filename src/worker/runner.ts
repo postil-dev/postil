@@ -1,7 +1,7 @@
 import { hostname } from "node:os";
 
 import { getDb, getPool } from "@/lib/db";
-import { GitHubHttpError } from "@/lib/github/checks";
+import { AmbiguousCheckRunCreationError, GitHubHttpError } from "@/lib/github/checks";
 import { optionalEnv, readPositiveIntEnv, requireEnv } from "@/lib/env";
 import {
   recordCustomerNotificationEmailFailure,
@@ -158,6 +158,23 @@ function reconciliationRateLimitDeadline(
   }
   const wait = error.retryAt.getTime() - Date.now();
   return wait > 0 && wait <= RECONCILIATION_RATE_LIMIT_MAX_WAIT_MS ? error.retryAt : undefined;
+}
+
+// Cleanup can fail both checks independently, including nested PATCH and
+// verification failures. Wait for the last reset, retaining the finite budget.
+function cleanupRateLimitDeadline(error: unknown): Date | undefined {
+  if (error instanceof GitHubHttpError) {
+    const reset = error.retryAt;
+    return reset && Number.isFinite(reset.getTime()) && reset.getTime() > Date.now()
+      ? reset : undefined;
+  }
+  if (!(error instanceof AggregateError)) return undefined;
+  let latest: Date | undefined;
+  for (const nested of error.errors) {
+    const reset = cleanupRateLimitDeadline(nested);
+    if (reset && (!latest || reset > latest)) latest = reset;
+  }
+  return latest;
 }
 
 async function handleJob(
@@ -447,8 +464,11 @@ export async function runClaimedJob(
         )
       : await failJob(getPool(), job, message, {
           permanent,
+          ...(job.kind === "check-run-cleanup"
+            ? { retryAt: cleanupRateLimitDeadline(err) } : {}),
           ...(["review", FEEDBACK_REVIEW_JOB_KIND].includes(job.kind) &&
-          err instanceof GitHubHttpError && err.retryAt && Number.isFinite(err.retryAt.getTime())
+          (err instanceof GitHubHttpError || err instanceof AmbiguousCheckRunCreationError) &&
+          err.retryAt && Number.isFinite(err.retryAt.getTime())
             ? { retryAt: err.retryAt } : {}),
           // A queued reconciliation job blocks its next scheduling, so it waits
           // out the rate limit itself instead of spending attempts on it.
