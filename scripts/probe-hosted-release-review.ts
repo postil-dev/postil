@@ -78,7 +78,13 @@ export const remoteReviewProgram = String.raw`(async () => {
      !Array.isArray(selected.pull_requests)||selected.pull_requests.length!==1||
      selected.pull_requests[0]?.number!==input.pr||selected.pull_requests[0]?.head?.sha!==input.head)throw Error('check run association changed');
   const observations=async(watermark)=>read(
-    'SELECT v.id, v.public_id, v.status, v.error_message IS NULL AS no_error, v.finished_at IS NOT NULL AS finished, v.advisory_check_run_id AS advisory, v.gate_check_run_id AS gate, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.line=$6) AS cli_match, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.seq=1 AND l.line=$9) AS release_match FROM reviews v JOIN repositories r ON r.id=v.repository_id WHERE r.github_repo_id=$1 AND v.pr_number=$2 AND v.head_sha=$3 AND v.source_github_installation_id=$4 AND v.source_github_repo_id=$1 AND v.source_repo_full_name=$5 AND v.trigger_source=\'github_check_rerun\' AND v.trigger_context->>\'webhookEvent\'=\'check_run\' AND v.trigger_context->>\'webhookAction\'=\'rerequested\' AND v.trigger_context->>\'checkName\'=$7 AND v.id>$8 ORDER BY v.id LIMIT 10',
+    'SELECT v.id, v.public_id, v.status, v.error_message IS NULL AS no_error, v.finished_at IS NOT NULL AS finished, v.advisory_check_run_id AS advisory, v.gate_check_run_id AS gate, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.line=$6) AS cli_match, EXISTS (SELECT 1 FROM review_logs l WHERE l.review_id=v.id AND l.seq=1 AND l.line=$9) AS release_match, '+
+    // A failed review can be terminal while its queue job is still retrying.
+    // Read both in one snapshot so we cannot miss a newly completed retry.
+    "EXISTS (SELECT 1 FROM job_attempt_receipts c JOIN jobs j ON j.id=c.job_id "+
+    "WHERE c.receipt_id=v.origin_claim_receipt_id AND c.event_kind='claim' "+
+    "AND j.kind='review' AND j.status IN ('queued','running')) AS job_active "+
+    'FROM reviews v JOIN repositories r ON r.id=v.repository_id WHERE r.github_repo_id=$1 AND v.pr_number=$2 AND v.head_sha=$3 AND v.source_github_installation_id=$4 AND v.source_github_repo_id=$1 AND v.source_repo_full_name=$5 AND v.trigger_source=\'github_check_rerun\' AND v.trigger_context->>\'webhookEvent\'=\'check_run\' AND v.trigger_context->>\'webhookAction\'=\'rerequested\' AND v.trigger_context->>\'checkName\'=$7 AND v.id>$8 ORDER BY v.id LIMIT 10',
     [repoId,input.pr,input.head,installation,input.repository,'postil CLI version '+input.version.slice('postil '.length),selected.name,watermark,'postil worker release '+input.target]);
   const terminalCheck=async(id,name,publicId)=>{
     if(!exactId(Number(id)))return false;
@@ -113,7 +119,7 @@ export const remoteReviewProgram = String.raw`(async () => {
           return;
         }
       }
-      if(!targetObserved){
+      if(!targetObserved&&!rows.some(row=>row.status==='failed'&&row.job_active)){
         const nextWatermark=Math.max(...rows.map(row=>Number(row.id)));
         await db.end();respond('retry',{watermark:nextWatermark});return;
       }

@@ -21,6 +21,7 @@ const row = (id: number, changes: Partial<Observation> = {}): Observation => ({
 });
 
 async function simulate(attempts: readonly (readonly Observation[])[], options: {
+  retry?: { failedId: number; next?: Observation };
   associations?: number; selectedHead?: string; checkHead?: string;
   checkExternalId?: string; previousCount?: number; rerunStatus?: number; advisoryConclusion?: string;
   pendingPolls?: number; executingRelease?: string; enforceExecLimit?: boolean;
@@ -31,6 +32,7 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
   let errors = 0;
   let tokenMints = 0;
   let observationReads = 0;
+  let pendingSeen = false;
   const calls: Array<{ path: string; method: string; signal: boolean }> = [];
   const token = randomBytes(32).toString("hex");
   class Client {
@@ -61,8 +63,16 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
         const selected = (attempts[rerequests - 1] ?? []).filter(item =>
           item.id > Number(args[7]) && (item.repository ?? input.repository) === args[4] &&
           (item.head ?? input.head) === args[2]);
+        expect(query).toContain("c.receipt_id=v.origin_claim_receipt_id");
+        expect(query).toContain("j.id=c.job_id");
+        expect(query).toContain("j.status IN ('queued','running')) AS job_active");
+        const retry = options.retry;
+        const pending = retry && selected.some(item => item.id === retry.failedId);
+        if (pending && pendingSeen && retry.next) selected.push(retry.next);
+        if (pending) pendingSeen = true;
         observationReads++;
         return { rows: selected.map(item => ({ ...item,
+          job_active: pending && item.id === retry.failedId && selected.length === 1,
           cli_match: item.cli_match && args[5] === "postil CLI version 0.9.21",
           release_match: item.release_match && args[8] === `postil worker release ${target}` &&
             query.includes("l.seq=1 AND l.line=$9"),
@@ -126,7 +136,7 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
       });
       remoteDurations.push(now - started);
       return JSON.parse(observed);
-    }, { now: () => now, sleep: async milliseconds => { now += milliseconds + 60000; } });
+    }, { now: () => now, sleep: async milliseconds => { now += milliseconds + (options.retry ? 10000 : 60000); } });
     output = JSON.stringify(receipt);
   } catch { errors++; }
   return { output, errors, rerequests, tokenMints, calls, remoteSleeps, remoteDurations, elapsed: now - 1800000000000 };
@@ -207,6 +217,28 @@ describe("owned hosted release review probe", () => {
     expect(accepted.rerequests).toBe(4);
     expect(JSON.parse(accepted.output).reviewId).toBe(104);
     expect(accepted.elapsed).toBeLessThan(9 * 60_000);
+  });
+
+  test.each([0, 4, 5])("observes a queued retry after %i source claims without another request", async count => {
+    const attempts = Array.from({ length: count }, (_, i) => [row(101 + i, { release_match: false })]);
+    attempts.push([row(106, { status: "failed", no_error: false, release_match: false })]);
+    const accepted = await simulate(attempts, { retry: { failedId: 106, next: row(107) } });
+    expect(accepted.rerequests).toBe(count + 1);
+    expect(accepted.errors).toBe(0);
+    expect(JSON.parse(accepted.output).reviewId).toBe(107);
+  });
+
+  test("a stuck job remains bounded and a source retry cannot prove acceptance", async () => {
+    const failed = row(101, { status: "failed", no_error: false });
+    const stuck = await simulate([[failed]], { retry: { failedId: 101 } });
+    expect(stuck.output).toBe("");
+    expect(stuck.rerequests).toBe(1);
+    expect(stuck.elapsed).toBeLessThanOrEqual(9 * 60_000);
+    const source = await simulate([[failed], [row(103)]], {
+      retry: { failedId: 101, next: row(102, { release_match: false }) },
+    });
+    expect(source.rerequests).toBe(2);
+    expect(JSON.parse(source.output).reviewId).toBe(103);
   });
 
   test("source-only claims remain bounded and never authorize replacement", async () => {

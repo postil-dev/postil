@@ -76,6 +76,13 @@ const OPERATIONAL_INDEXES: OperationalIndex[] = [
       WHERE ((kind = 'webhook-dispatch'::text) AND (status = ANY (ARRAY['queued'::job_status, 'running'::job_status, 'failed'::job_status])))`,
   },
   {
+    name: "reviews_feedback_poll_idx",
+    createSql:
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS "reviews_feedback_poll_idx" ON "reviews" ("queued_at", "id", "repository_id", "pr_number", "source_github_installation_id", "finished_at")',
+    definitionFragments: ["public.reviews"],
+    definitionSuffix: "ON public.reviews USING btree (queued_at, id, repository_id, pr_number, source_github_installation_id, finished_at)",
+  },
+  {
     name: "jobs_running_locked_at_idx",
     createSql:
       'CREATE INDEX CONCURRENTLY IF NOT EXISTS "jobs_running_locked_at_idx" ON "jobs" ("locked_at") WHERE "status" = \'running\'',
@@ -179,6 +186,7 @@ const OPERATIONAL_INDEXES: OperationalIndex[] = [
 export const MANAGED_RELEASE_OPERATIONAL_INDEXES: readonly string[] = [
   "jobs_metrics_kind_status_idx",
   "jobs_webhook_dispatch_receipt_idx",
+  "reviews_feedback_poll_idx",
   "ilert_alert_events_canary_observation_idx",
 ];
 const MANAGED_RELEASE_LOCK_WAIT_MS = 60_000;

@@ -1,0 +1,3 @@
+-- The review feedback scheduler uses a covering index on existing reviews.
+-- The operational index release step builds it concurrently outside this
+-- transaction and verifies the complete definition before rollout.
