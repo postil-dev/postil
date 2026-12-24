@@ -1868,6 +1868,9 @@ export const webhookDeliveries = pgTable(
     completedAt: timestamp("completed_at", { withTimezone: true }),
   },
   (t) => [
+    index("webhook_deliveries_pending_received_idx")
+      .on(t.receivedAt)
+      .where(sql`${t.completedAt} IS NULL`),
     index("webhook_deliveries_completed_at_idx")
       .on(t.completedAt)
       .where(sql`${t.completedAt} IS NOT NULL`),

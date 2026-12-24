@@ -108,6 +108,13 @@ const OPERATIONAL_INDEXES: OperationalIndex[] = [
     ],
   },
   {
+    name: "webhook_deliveries_pending_received_idx",
+    createSql:
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS "webhook_deliveries_pending_received_idx" ON "webhook_deliveries" ("received_at") WHERE "completed_at" IS NULL',
+    definitionFragments: ["public.webhook_deliveries"],
+    definitionSuffix: "ON public.webhook_deliveries USING btree (received_at) WHERE (completed_at IS NULL)",
+  },
+  {
     name: "webhook_deliveries_completed_at_idx",
     createSql:
       'CREATE INDEX CONCURRENTLY IF NOT EXISTS "webhook_deliveries_completed_at_idx" ON "webhook_deliveries" ("completed_at") WHERE "completed_at" IS NOT NULL',
@@ -187,6 +194,7 @@ export const MANAGED_RELEASE_OPERATIONAL_INDEXES: readonly string[] = [
   "jobs_metrics_kind_status_idx",
   "jobs_webhook_dispatch_receipt_idx",
   "reviews_feedback_poll_idx",
+  "webhook_deliveries_pending_received_idx",
   "ilert_alert_events_canary_observation_idx",
 ];
 const MANAGED_RELEASE_LOCK_WAIT_MS = 60_000;

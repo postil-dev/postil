@@ -520,6 +520,29 @@ export async function applyReviewedFeedbackPollIndexMigration(
     migrations, source, REVIEWED_REVIEW_FEEDBACK_POLL_INDEX_MIGRATION, options);
 }
 
+const REVIEWED_PENDING_WEBHOOK_INDEX_MIGRATION = {
+  folderMillis: 1798087091050,
+  hash: "7d8ac709675ad5b8fe39a5d1fce51418bf0bc1aabde3ba65ee7d3bb5b0f0e597",
+} as const;
+
+/** Journal the pending webhook index before the concurrent release step. */
+export async function applyReviewedPendingWebhookIndexMigration(
+  pool: Pool, sourceReleaseSha: string, releaseSha: string, protocol: string,
+  migrations: readonly ManagedReleaseMigrationIdentity[], source: string,
+  options: { dryRun?: boolean } = {},
+): Promise<boolean> {
+  checkedMigrationIdentities(migrations);
+  const predecessor = migrations.filter((migration) =>
+    migration.folderMillis < REVIEWED_PENDING_WEBHOOK_INDEX_MIGRATION.folderMillis
+  ).sort((left, right) => right.folderMillis - left.folderMillis)[0];
+  if (predecessor?.folderMillis !== REVIEWED_REVIEW_FEEDBACK_POLL_INDEX_MIGRATION.folderMillis ||
+      predecessor.hash !== REVIEWED_REVIEW_FEEDBACK_POLL_INDEX_MIGRATION.hash) {
+    throw new Error("pending webhook index migration requires the reviewed feedback poll predecessor");
+  }
+  return applyExactReviewedMigration(pool, sourceReleaseSha, releaseSha, protocol,
+    migrations, source, REVIEWED_PENDING_WEBHOOK_INDEX_MIGRATION, options);
+}
+
 /** Journal the index handoff after residency before the concurrent release step. */
 export async function applyReviewedJobMetricsIndexesMigration(
   pool: Pool, sourceReleaseSha: string, releaseSha: string, protocol: string,

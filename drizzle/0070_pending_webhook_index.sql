@@ -1,0 +1,2 @@
+-- The operational index step builds the pending delivery index concurrently
+-- outside this transaction and verifies its keys and predicate before rollout.
