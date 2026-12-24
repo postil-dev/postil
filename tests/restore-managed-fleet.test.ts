@@ -183,9 +183,24 @@ describe("durable managed fleet recovery", () => {
           throw Error("unexpected read");
         } };
         let queries = 0;
+        let protectedRead = false;
         class Client {
           async connect() {} async end() {}
-          async query() { return { rows: [{ instance_id: scenario === "wrong-process" ||
+          async query(input: string | {text: string}) {
+            if (typeof input === "string" && input.startsWith("BEGIN")) {
+              expect(protectedRead).toBe(false);
+              expect(input).toContain("BEGIN READ ONLY");
+              expect(input).toContain("SET LOCAL statement_timeout=750");
+              expect(input).toContain("SET LOCAL lock_timeout=100");
+              protectedRead = true;
+              return { rows: [] };
+            }
+            if (input === "ROLLBACK") {
+              protectedRead = false;
+              return { rows: [] };
+            }
+            expect(protectedRead).toBe(true);
+            return { rows: [{ instance_id: scenario === "wrong-process" ||
               (scenario === "next-heartbeat" && queries++ < 30) ? "fixture-other-10-uuid" : "fixture-host-10-uuid",
             observed_ms: Date.now() - (scenario === "previous-boot" ? 25_000 : scenario === "stale" ? 60_000 : 0),
             age: scenario === "stale" ? 60 : 0 }] }; }
@@ -196,6 +211,7 @@ describe("durable managed fleet recovery", () => {
         await new AsyncFunction("require", "process", "console", "Bun", program)(
           (name: string) => modules[name], { env: { POSTIL_RELEASE_SHA: scenario === "wrong-release" ? targetSha : sourceSha } },
           { log: (text: string) => { emitted = JSON.parse(text); } }, { sleep: async () => {} });
+        expect(protectedRead).toBe(false);
         return JSON.stringify(emitted);
       } };
       expect(await workerReady(adapter, source()[2]!, sourceSha)).toBe(scenario === "ready" || scenario === "next-heartbeat");
