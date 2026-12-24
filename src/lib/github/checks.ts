@@ -227,15 +227,22 @@ function checkFailureKind(error: unknown): string {
 }
 
 export class AmbiguousCheckRunCreationError extends Error {
+  readonly retryAt?: Date;
+
   constructor(
     readonly externalId: string,
     cause: unknown,
-    lookup: string,
+    lookupFailure?: unknown,
   ) {
+    const lookup = lookupFailure === undefined ? "no_match" : checkFailureKind(lookupFailure);
     super(`GitHub check-run creation is ambiguous for ${externalId} (create=${checkFailureKind(cause)} lookup=${lookup})`, {
       cause,
     });
     this.name = "AmbiguousCheckRunCreationError";
+    if (lookupFailure instanceof GitHubHttpError && lookupFailure.retryAt &&
+        lookupFailure.retryAt.getTime() > Date.now()) {
+      this.retryAt = lookupFailure.retryAt;
+    }
   }
 }
 
@@ -313,7 +320,6 @@ export async function createCheckRun(
     const couldHaveReachedGitHub =
       !(error instanceof GitHubHttpError) || error.status >= 500;
     if (!options.externalId || !couldHaveReachedGitHub) throw error;
-    let lookup = "no_match";
     const reconciled = await findCheckRunByExternalId(
       token,
       repoFullName,
@@ -322,11 +328,10 @@ export async function createCheckRun(
       options.externalId,
       AbortSignal.timeout(CHECK_RUN_RECONCILE_TIMEOUT_MS),
     ).catch((lookupError) => {
-      lookup = checkFailureKind(lookupError);
-      return null;
+      throw new AmbiguousCheckRunCreationError(options.externalId!, error, lookupError ?? new Error());
     });
     if (reconciled !== null) return reconciled;
-    throw new AmbiguousCheckRunCreationError(options.externalId, error, lookup);
+    throw new AmbiguousCheckRunCreationError(options.externalId, error);
   }
 }
 

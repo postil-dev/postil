@@ -1,7 +1,7 @@
 import { hostname } from "node:os";
 
 import { getDb, getPool } from "@/lib/db";
-import { GitHubHttpError } from "@/lib/github/checks";
+import { AmbiguousCheckRunCreationError, GitHubHttpError } from "@/lib/github/checks";
 import { optionalEnv, readPositiveIntEnv, requireEnv } from "@/lib/env";
 import {
   recordCustomerNotificationEmailFailure,
@@ -467,7 +467,8 @@ export async function runClaimedJob(
           ...(job.kind === "check-run-cleanup"
             ? { retryAt: cleanupRateLimitDeadline(err) } : {}),
           ...(["review", FEEDBACK_REVIEW_JOB_KIND].includes(job.kind) &&
-          err instanceof GitHubHttpError && err.retryAt && Number.isFinite(err.retryAt.getTime())
+          (err instanceof GitHubHttpError || err instanceof AmbiguousCheckRunCreationError) &&
+          err.retryAt && Number.isFinite(err.retryAt.getTime())
             ? { retryAt: err.retryAt } : {}),
           // A queued reconciliation job blocks its next scheduling, so it waits
           // out the rate limit itself instead of spending attempts on it.

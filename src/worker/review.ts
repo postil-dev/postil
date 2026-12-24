@@ -2329,6 +2329,8 @@ export async function runReviewJob(
         ? await prepareReviewObservation(transactionReceiptClient(tx), reviewId, "failed", timing.lease) : [];
       await tx.insert(schema.jobs).values({
         kind: "check-run-cleanup",
+        // A rate-limited lookup also applies to the first durable lookup.
+        runAfter: err instanceof AmbiguousCheckRunCreationError ? err.retryAt : undefined,
         payload: {
           installationId: payload.installationId,
           repoFullName: payload.repoFullName,

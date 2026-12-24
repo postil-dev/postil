@@ -1402,6 +1402,31 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 
 
 describe("GitHub rate-limit finite runner handoff", () => {
+  test("an ambiguous create preserves the lookup reset for the review retry", async () => {
+    const original = globalThis.fetch;
+    const reset = Math.floor(Date.now() / 1000) + 600;
+    const methods: string[] = [];
+    globalThis.fetch = (async (_url, init) => {
+      methods.push(String(init?.method));
+      if (init?.method === "POST") throw new TypeError("lost response");
+      return new Response("limited", { status: 403, headers: {
+        "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset),
+      } });
+    }) as typeof fetch;
+    reviewRun = async () => {
+      await createCheckRun(crypto.randomUUID(), "octo/repo", "postil/review", "a".repeat(40), {
+        externalId: "postil:synthetic:review",
+      });
+    };
+    try {
+      await runClaimedJob(reviewJob(209), "rate-worker", "worker");
+      expect(methods).toEqual(["POST", "GET"]);
+      expect(failed[0]?.error).toContain("create=transport lookup=http_403");
+      expect(failureDeadlines).toEqual([new Date(reset * 1000 + 1000)]);
+      expect(attemptPreservations).toEqual([undefined]);
+    } finally { globalThis.fetch = original; }
+  });
+
   test("cleanup respects the latest nested reset without refunding attempts", async () => {
     const reset = new Date(Date.now() + 600_000);
     cleanupRun = async () => {
