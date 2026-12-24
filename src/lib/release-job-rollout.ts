@@ -497,6 +497,29 @@ const REVIEWED_JOB_METRICS_INDEXES_MIGRATION = {
   hash: "504d7180813a44bee87301f6c64f28f8f7323c2f27bd8aa7beeb05d8e8a5840d",
 } as const;
 
+const REVIEWED_REVIEW_FEEDBACK_POLL_INDEX_MIGRATION = {
+  folderMillis: 1798076636346,
+  hash: "bfd5b2f1e09862d7b64f41a076d79ebe7164ed15e2edb572da0071b771e3d2ea",
+} as const;
+
+/** Journal the feedback poll index before the concurrent release step. */
+export async function applyReviewedFeedbackPollIndexMigration(
+  pool: Pool, sourceReleaseSha: string, releaseSha: string, protocol: string,
+  migrations: readonly ManagedReleaseMigrationIdentity[], source: string,
+  options: { dryRun?: boolean } = {},
+): Promise<boolean> {
+  checkedMigrationIdentities(migrations);
+  const predecessor = migrations.filter((migration) =>
+    migration.folderMillis < REVIEWED_REVIEW_FEEDBACK_POLL_INDEX_MIGRATION.folderMillis
+  ).sort((left, right) => right.folderMillis - left.folderMillis)[0];
+  if (predecessor?.folderMillis !== REVIEWED_JOB_METRICS_INDEXES_MIGRATION.folderMillis ||
+      predecessor.hash !== REVIEWED_JOB_METRICS_INDEXES_MIGRATION.hash) {
+    throw new Error("feedback poll index migration requires the reviewed job metrics predecessor");
+  }
+  return applyExactReviewedMigration(pool, sourceReleaseSha, releaseSha, protocol,
+    migrations, source, REVIEWED_REVIEW_FEEDBACK_POLL_INDEX_MIGRATION, options);
+}
+
 /** Journal the index handoff after residency before the concurrent release step. */
 export async function applyReviewedJobMetricsIndexesMigration(
   pool: Pool, sourceReleaseSha: string, releaseSha: string, protocol: string,

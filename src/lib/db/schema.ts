@@ -392,6 +392,10 @@ export const reviews = pgTable(
     uniqueIndex("reviews_public_id_idx").on(t.publicId),
     index("reviews_repo_pr_idx").on(t.repositoryId, t.prNumber),
     index("reviews_status_idx").on(t.status),
+    // The feedback scheduler checks recent reviews without loading their reports.
+    index("reviews_feedback_poll_idx").on(
+      t.queuedAt, t.id, t.repositoryId, t.prNumber, t.sourceGithubInstallationId, t.finishedAt,
+    ),
     index("reviews_running_started_at_idx")
       .on(t.startedAt)
       .where(sql`${t.status} = 'running'`),

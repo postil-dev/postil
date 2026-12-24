@@ -11,6 +11,7 @@ import {
   applyReviewedIlertCanaryAlertKeyMigration,
   applyReviewedJobAttemptReceiptsMigration,
   applyReviewedJobMetricsIndexesMigration,
+  applyReviewedFeedbackPollIndexMigration,
   applyReviewedOrganizationResidencyMigration,
   applyReviewedMonitoringDeliveryMigration,
   type ManagedReleaseMigrationIdentity,
@@ -195,6 +196,7 @@ export async function prepareReviewedAdditiveMigration(
       { apply: applyReviewedJobAttemptReceiptsMigration, file: "0066_job_attempt_receipts.sql" },
       { apply: applyReviewedOrganizationResidencyMigration, file: "0067_organization_data_residency.sql" },
       { apply: applyReviewedJobMetricsIndexesMigration, file: "0068_job_metrics_operational_indexes.sql" },
+      { apply: applyReviewedFeedbackPollIndexMigration, file: "0069_review_feedback_poll_index.sql" },
     ].map((step, index, steps) => {
       const through = migrations.slice(0, migrations.length - (steps.length - 1 - index));
       return { ...step, through, identity: through.at(-1) };
@@ -226,6 +228,9 @@ export async function prepareReviewedAdditiveMigration(
     }
     if (applied[6] && !applied[5]) {
       throw new Error("reviewed job metrics indexes migration is missing its residency predecessor");
+    }
+    if (applied[7] && !applied[6]) {
+      throw new Error("reviewed feedback poll index migration is missing its job metrics predecessor");
     }
     // Journaled steps are complete. Only later steps apply in order, so a
     // retry never presents an already recorded migration to its predecessor.

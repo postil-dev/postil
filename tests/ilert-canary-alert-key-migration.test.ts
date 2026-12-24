@@ -380,7 +380,8 @@ describeDb("iLert canary alert key migration", () => {
 
     const jobStateIndex = "jobs_metrics_kind_status_idx";
     const webhookIndex = "jobs_webhook_dispatch_receipt_idx";
-    const managedIndexes = [jobStateIndex, webhookIndex, canaryIndex];
+    const pollIndex = "reviews_feedback_poll_idx";
+    const managedIndexes = [jobStateIndex, webhookIndex, pollIndex, canaryIndex];
     await client!.query(`DROP INDEX "${jobStateIndex}", "${webhookIndex}"`);
     // A narrower index with the same keys must not count as the reviewed index.
     await client!.query(`CREATE INDEX "${jobStateIndex}" ON jobs (kind, status) WHERE status = 'done'`);
@@ -394,6 +395,14 @@ describeDb("iLert canary alert key migration", () => {
     expect(await ensureOperationalIndexes(pool!, { managedRelease: true })).toEqual(managedIndexes);
     expect(await indexIdentity(client!, jobStateIndex)).toMatchObject({ unique: false, valid: true });
     expect(await indexIdentity(client!, webhookIndex)).toMatchObject({ unique: false, valid: true });
+    const poll = await indexIdentity(client!, pollIndex);
+    expect(poll).toMatchObject({ unique: false, valid: true });
+    const definition = await client!.query<{ definition: string }>(
+      "SELECT pg_get_indexdef($1::regclass) AS definition", [`public.${pollIndex}`],
+    );
+    expect(definition.rows[0]?.definition).toContain(
+      "(queued_at, id, repository_id, pr_number, source_github_installation_id, finished_at)",
+    );
     expect(await indexIdentity(client!, canaryIndex)).toMatchObject({
       unique: false,
       valid: true,
