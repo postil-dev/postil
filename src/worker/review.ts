@@ -2371,7 +2371,7 @@ export async function runReviewJob(
     // first tokened call); with one, fail them closed - unless the watchdog
     // already claimed this review and completed them itself (0 rows above).
     if (token && failedRows.length > 0) {
-      await failCheckRuns(
+      const outcome = await failCheckRuns(
         token,
         payload.repoFullName,
         advisoryCheckRunId,
@@ -2384,7 +2384,7 @@ export async function runReviewJob(
         gateEnabled,
         coverageCapacity,
       );
-      reviewLog.line("forge check-runs updated for review failure");
+      reviewLog.line(outcome);
     }
     // A preflight rejection becomes one durable failed review and one exact
     // terminal check pair. Retrying the review job would create duplicate
@@ -2666,7 +2666,7 @@ export async function failCheckRuns(
   expectedChecks?: ExpectedFailureCheckRuns,
   gateEnabled = true,
   coverageCapacity?: CheckRunCleanupJobPayload["coverageCapacity"],
-): Promise<void> {
+): Promise<string> {
   const details = detailsUrl ? `\n\n[Review details](${detailsUrl})` : "";
   const publicationIncomplete = expectedChecks?.publicationIncomplete === true;
   if (coverageCapacity !== undefined &&
@@ -2725,6 +2725,7 @@ export async function failCheckRuns(
       signal,
     );
   };
+  let gateUpdate = "no_id";
   if (gateCheckRunId != null) {
     const gateSummary = gateEnabled
       ? publicationIncomplete
@@ -2733,31 +2734,34 @@ export async function failCheckRuns(
           ? `${summary}\n\nThe merge check remains blocked because review coverage is incomplete.`
           : `${summary}\n\nThe merge check remains blocked because an unreviewed head is not a passing head. Push again or re-request the check.`
       : `${summary}\n\nMerge blocking is disabled for this organization.`;
-    await complete(
+    gateUpdate = await complete(
       gateCheckRunId,
       expectedChecks?.gate,
       gateEnabled ? "failure" : "neutral",
       gateEnabled ? reviewTitle : "Postil gate is advisory",
       gateSummary,
-    ).catch((error) => {
+    ).then(() => "acknowledged").catch((error) => {
       errors.push(error);
       console.error(
         `failed to complete gate check-run: ${redactSecrets(error, [token])}`,
       );
+      return "unconfirmed";
     });
   }
+  let advisoryUpdate = "no_id";
   if (advisoryCheckRunId != null) {
-    await complete(
+    advisoryUpdate = await complete(
       advisoryCheckRunId,
       expectedChecks?.advisory,
       "failure",
       reviewTitle,
       summary,
-    ).catch((error) => {
+    ).then(() => "acknowledged").catch((error) => {
       errors.push(error);
       console.error(
         `failed to complete advisory check-run: ${redactSecrets(error, [token])}`,
       );
+      return "unconfirmed";
     });
   }
   if (throwOnError && errors.length > 0) {
@@ -2766,6 +2770,7 @@ export async function failCheckRuns(
       "could not complete failed review check-runs",
     );
   }
+  return `failure checks advisory=${advisoryUpdate} gate=${gateUpdate}`;
 }
 
 /** Retryable worker job that completes check-runs after a watchdog kill. */
