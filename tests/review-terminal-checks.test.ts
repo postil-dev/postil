@@ -378,6 +378,22 @@ describe("review terminal check-runs", () => {
     expect(completions).toEqual([]);
   });
 
+  test("failure diagnostics report each known check independently", async () => {
+    const report = (advisory: number | null, gate: number | null) =>
+      failCheckRuns("test-token", "postil-dev/postil", advisory, gate, "worker stopped");
+
+    expect(await report(null, null)).toBe("failure checks advisory=no_id gate=no_id");
+    expect(completions).toHaveLength(0);
+    expect(await report(11, null)).toBe("failure checks advisory=acknowledged gate=no_id");
+    expect(await report(11, 22)).toBe("failure checks advisory=acknowledged gate=acknowledged");
+
+    failingCompletionIds.add(22);
+    expect(await report(11, 22)).toBe("failure checks advisory=acknowledged gate=unconfirmed");
+    failingCompletionIds.add(11);
+    expect(await report(11, 22)).toBe("failure checks advisory=unconfirmed gate=unconfirmed");
+    expect(completions.map(({ id }) => id)).toEqual([11, 22, 11, 11]);
+  });
+
   test("strict cleanup rejects when a check-run remains incomplete", async () => {
     failingCompletionIds.add(22);
 
