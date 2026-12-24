@@ -979,8 +979,12 @@ describe("check-run publication verification", () => {
     expect(methods).toEqual(["GET", "PATCH", "GET"]);
   });
 
-  for (const [scenario, failure] of [
+  for (const [scenario, failure, advisory = false] of [
     ["converges", null],
+    ["converges", null, true],
+    ["queued", null, true],
+    ["still pending", "is not completed", true],
+    ["different head", "identity", true],
     ["queued", null],
     ["still pending", "is not completed"],
     ["wrong initial head", "identity"],
@@ -988,11 +992,13 @@ describe("check-run publication verification", () => {
     ["wrong output", "expected output"],
     ["aborted", "lease expired"],
   ] as const) {
-    test(`gate verification after a stale read: ${scenario}`, async () => {
+    test(`${advisory ? "advisory" : "gate"} verification after a stale read: ${scenario}`, async () => {
       const methods: string[] = [];
       const signals: Array<AbortSignal | null | undefined> = [];
       const controller = new AbortController();
-      const gate = { ...expected, name: "postil/gate", externalId: "postil:run:gate" };
+      const check = advisory
+        ? { ...expected, conclusion: "failure" as const }
+        : { ...expected, name: "postil/gate", externalId: "postil:run:gate" };
       let firstRead = 0;
       globalThis.fetch = (async (_input, init) => {
         methods.push(init?.method ?? "GET");
@@ -1009,20 +1015,20 @@ describe("check-run publication verification", () => {
           controller.abort(new Error("lease expired"));
         }
         return Response.json({
-          id: gate.id,
-          name: gate.name,
-          external_id: gate.externalId,
-          head_sha: wrongHead ? "other" : gate.headSha,
+          id: check.id,
+          name: check.name,
+          external_id: check.externalId,
+          head_sha: wrongHead ? "other" : check.headSha,
           status: done ? "completed" : scenario === "queued" ? "queued" : "in_progress",
-          conclusion: done ? gate.conclusion : null,
+          conclusion: done ? check.conclusion : null,
           output: done
-            ? { title: "Gate", summary: scenario === "wrong output" ? "Old" : "Ready" }
+            ? { title: "Check", summary: scenario === "wrong output" ? "Old" : "Ready" }
             : null,
         });
       }) as typeof fetch;
 
       const result = completeExpectedCheckRun(
-        "token", "octo/repo", gate, "Gate", "Ready", controller.signal,
+        "token", "octo/repo", check, "Check", "Ready", controller.signal,
       );
       if (failure) await expect(result).rejects.toThrow(failure);
       else await result;
