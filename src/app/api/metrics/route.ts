@@ -450,7 +450,6 @@ async function collectDatabaseMetrics(
       reviews_queued_24h: string;
       reviews_started_24h: string;
       reviews_finished_24h: string;
-      webhook_deliveries_24h: string;
       webhook_pending: string;
       oldest_webhook_pending_age_seconds: string;
       webhook_recovery_requests: string;
@@ -519,7 +518,6 @@ async function collectDatabaseMetrics(
         (SELECT count(*)::text FROM reviews WHERE queued_at >= now() - interval '24 hours') AS reviews_queued_24h,
         (SELECT count(*)::text FROM reviews WHERE started_at >= now() - interval '24 hours') AS reviews_started_24h,
         (SELECT count(*)::text FROM reviews WHERE finished_at >= now() - interval '24 hours') AS reviews_finished_24h,
-        (SELECT count(*)::text FROM webhook_deliveries WHERE received_at >= now() - interval '24 hours') AS webhook_deliveries_24h,
         (SELECT count(*)::text FROM webhook_deliveries WHERE completed_at IS NULL) AS webhook_pending,
         (SELECT COALESCE(EXTRACT(EPOCH FROM now() - MIN(delivery.received_at)), 0)::int::text
            FROM webhook_deliveries delivery
@@ -718,6 +716,10 @@ async function collectDatabaseMetrics(
 
   const reviewStatusCounts = countMap(reviewsByStatus.rows, "status");
   const review24hStatusCounts = countMap(reviews24hByStatus.rows, "status");
+  const webhookDeliveries24hByEvent = webhooks24hByEvent.rows.map((eventRow) => ({
+    event: eventRow.event,
+    count: toNumber(eventRow.count),
+  }));
   const completed = toNumber(silence.rows[0]?.completed);
   const silent = toNumber(silence.rows[0]?.silent);
   const silenceRate = completed > 0 ? silent / completed : 0;
@@ -767,7 +769,7 @@ async function collectDatabaseMetrics(
       ["true", toNumber(row.enabled_repositories)],
       ["false", toNumber(row.disabled_repositories)],
     ]),
-    webhookDeliveries24h: toNumber(row.webhook_deliveries_24h),
+    webhookDeliveries24h: webhookDeliveries24hByEvent.reduce((total, event) => total + event.count, 0),
     webhookPending: toNumber(row.webhook_pending),
     oldestWebhookPendingAge: toNumber(row.oldest_webhook_pending_age_seconds),
     webhookRecoveryRequests: toNumber(row.webhook_recovery_requests),
@@ -778,10 +780,7 @@ async function collectDatabaseMetrics(
     webhookRecoveryLastScanAge: toNumber(
       row.webhook_recovery_last_scan_age_seconds,
     ),
-    webhookDeliveries24hByEvent: webhooks24hByEvent.rows.map((eventRow) => ({
-      event: eventRow.event,
-      count: toNumber(eventRow.count),
-    })),
+    webhookDeliveries24hByEvent,
     jobCounts: jobsByKindStatus.rows.map((jobRow) => ({
       kind: jobRow.kind,
       status: jobRow.status,
