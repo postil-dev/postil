@@ -458,6 +458,58 @@ describeDb("GitHub App webhook redelivery", () => {
     expect(state.rows[0]?.cursor).toBe("page-4");
   });
 
+  for (const count of [9, 10, 11]) {
+    test(`continues a completed sweep's ${count} failures without waiting for the next sweep`, async () => {
+      const failures = Array.from({ length: count }, (_, index) =>
+        failedDelivery({ id: 1000 + index, guid: `backlog-${index}`, status_code: 503 })
+      );
+      const accepted = () => new Response(null, { status: 202 });
+      const first = await runWebhookRedeliveryPass(pool, {
+        now: NOW, appJwt: "test-jwt",
+        fetchImpl: fetchQueue([page(failures), ...failures.slice(0, 10).map(accepted)], []),
+      });
+      expect(first.accepted).toBe(Math.min(count, 10));
+
+      const calls: Array<{ url: string; method: string }> = [];
+      const link = '<https://api.github.com/app/hook/deliveries?cursor=more>; rel="next"';
+      const next = await runWebhookRedeliveryPass(pool, {
+        now: new Date(NOW.getTime() + 900_000), maxPages: 1, appJwt: "test-jwt",
+        fetchImpl: fetchQueue([page([failedDelivery()], { link }), accepted()], calls),
+      });
+      expect(next.accepted).toBe(Math.max(0, count - 10));
+      expect(calls.filter(call => call.method === "POST").map(call => new URL(call.url).pathname))
+        .toEqual(count === 11 ? ["/app/hook/deliveries/1010/attempts"] : []);
+      const state = await pool.query("SELECT cursor, last_sweep_completed_at FROM github_webhook_redelivery_state");
+      expect(state.rows[0]).toEqual({ cursor: "more", last_sweep_completed_at: NOW });
+    });
+  }
+
+  test("partial scans respect the reserve, local receipts, retries and newer observations", async () => {
+    const failures = Array.from({ length: 6 }, (_, index) =>
+      failedDelivery({ id: 3000 + index, guid: `prior-${index}` })
+    );
+    await runWebhookRedeliveryPass(pool, {
+      now: NOW, appJwt: "test-jwt", maxRedeliveries: 1,
+      fetchImpl: fetchQueue([page(failures), new Error("ambiguous")], []),
+    });
+    await pool.query("INSERT INTO webhook_deliveries (delivery_id, event, completed_at) VALUES ('prior-1','pull_request',now())");
+    const success = failedDelivery({ id: 4002, guid: "prior-2", redelivery: true,
+      delivered_at: "2026-07-17T11:59:00Z", status: "OK", status_code: 204 });
+    const link = '<https://api.github.com/app/hook/deliveries?cursor=more>; rel="next"';
+    const calls: Array<{ url: string; method: string }> = [];
+    const result = await runWebhookRedeliveryPass(pool, {
+      now: new Date(NOW.getTime() + 900_000), maxPages: 1, appJwt: "test-jwt",
+      fetchImpl: fetchQueue([
+        page([success, failures[3]!], { link, "x-ratelimit-remaining": "26" }),
+        new Response(null, { status: 202 }),
+      ], calls),
+    });
+    expect(result.recovered).toBe(1);
+    expect(result.accepted).toBe(1);
+    expect(calls.map(call => call.method)).toEqual(["GET", "POST"]);
+    expect(calls[1]?.url).toEndWith("/3004/attempts");
+  });
+
   test("reconciles from the head before retrying an ambiguous request", async () => {
     await pool.query(
       `INSERT INTO github_webhook_redelivery_state (id, cursor, sweep_started_at)

@@ -385,6 +385,7 @@ async function persistPage(
   settledBefore: Date,
   limit: number,
   sweepStartedAt: Date,
+  completesSweep: boolean,
 ): Promise<{ candidates: Candidate[]; recovered: number; exhausted: number }> {
   for (const delivery of deliveries) {
     // The monitor ages terminal failures by updated_at. A rescan only refreshes observed_at for them.
@@ -473,6 +474,9 @@ async function persistPage(
     [now, MAX_REQUEST_ATTEMPTS, MAX_GUID_REQUEST_ATTEMPTS],
   );
 
+  // Between full sweeps, only drain first attempts already covered by a
+  // completed scan. A local receipt, any prior attempt for the GUID, or
+  // an observation in this sweep must wait for normal reconciliation.
   const candidates = await client.query<Candidate>(
     `SELECT failed.delivery_id AS "deliveryId",
             failed.request_attempts AS "requestAttempts"
@@ -482,6 +486,16 @@ async function persistPage(
         AND failed.delivered_at >= $1
         AND failed.delivered_at <= $2
         AND failed.request_attempts < $3
+        AND ($8::boolean OR (
+          failed.request_state IS NULL
+          AND failed.observed_at < $5
+          AND failed.observed_at <= (
+            SELECT last_sweep_completed_at FROM github_webhook_redelivery_state WHERE id = 1
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM webhook_deliveries WHERE delivery_id = failed.delivery_guid
+          )
+        ))
         AND (
           failed.request_state IS NULL
           OR (
@@ -511,7 +525,8 @@ async function persistPage(
       now,
       sweepStartedAt,
       limit,
-      MAX_GUID_REQUEST_ATTEMPTS,
+      completesSweep ? MAX_GUID_REQUEST_ATTEMPTS : 1,
+      completesSweep,
     ],
   );
   return {
@@ -546,6 +561,7 @@ async function observePage(
   now: Date,
   remainingRequestBudget: number,
   sweepStartedAt: Date,
+  completesSweep: boolean,
 ): Promise<{ candidates: Candidate[]; recovered: number; exhausted: number }> {
   const client = await pool.connect();
   try {
@@ -558,6 +574,7 @@ async function observePage(
       new Date(now.getTime() - DELIVERY_SETTLE_MS),
       remainingRequestBudget,
       sweepStartedAt,
+      completesSweep,
     );
     await client.query("COMMIT");
     return result;
@@ -748,19 +765,21 @@ export async function runWebhookRedeliveryPass(
       const rateBudget = page.remaining === null
         ? passBudget
         : Math.max(page.remaining - RATE_LIMIT_RESERVE, 0);
-      const remainingBudget = completesSweep ? Math.min(passBudget, rateBudget) : 0;
+      const lastPageOfPass = completesSweep || pageIndex + 1 >= maxPages;
+      const remainingBudget = lastPageOfPass ? Math.min(passBudget, rateBudget) : 0;
       const observed = await observePage(
         pool,
         page.deliveries,
         now,
         remainingBudget,
         sweepStartedAt,
+        completesSweep,
       );
       result.recovered += observed.recovered;
       result.exhausted += observed.exhausted;
 
       const lowRateLimit = page.remaining !== null && page.remaining <= RATE_LIMIT_RESERVE;
-      if (completesSweep && !lowRateLimit) {
+      if (remainingBudget > 0 && !lowRateLimit) {
         for (const candidate of observed.candidates) {
           if (result.requested >= maxRedeliveries) break;
           const requestResult = await requestRedelivery(
