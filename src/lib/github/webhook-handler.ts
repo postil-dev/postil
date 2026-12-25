@@ -127,6 +127,8 @@ interface PullRequestEventPayload {
   repository?: RepoSummary;
   pull_request?: {
     number: number;
+    state?: string;
+    merged?: boolean;
     draft?: boolean;
     head?: { sha?: string };
     base?: { sha?: string };
@@ -678,9 +680,14 @@ async function handlePullRequest(
     }
   } else if (!live.open || live.merged || live.draft) {
     // A ready_for_review event contradicts a live draft even when the refs match.
-    if (
+    const matchingDraft =
       (action === "edited" || action === "opened" || action === "reopened" || action === "synchronize") &&
-      pr.draft === true && live.open && !live.merged && live.draft &&
+      pr.draft === true && live.open && !live.merged && live.draft;
+    const matchingClosedEdit =
+      action === "edited" && pr.state === "closed" && live.confirmedClosed && !live.open &&
+      pr.merged === live.merged && pr.draft === live.draft;
+    if (
+      (matchingDraft || matchingClosedEdit) &&
       headSha && headSha === live.headSha && baseSha && baseSha === live.baseSha &&
       comparePullRequestSnapshotTimes(pr.updated_at, live.updatedAt) === "equal"
     ) return;

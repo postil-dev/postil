@@ -805,6 +805,8 @@ export interface PullRequestReviewContext {
   headSha: string;
   baseSha: string;
   open: boolean;
+  /** Only set when GitHub explicitly reports closure and both status flags. */
+  confirmedClosed?: boolean;
   merged: boolean;
   draft: boolean;
   updatedAt?: string;
@@ -972,6 +974,9 @@ export async function getPullRequestReviewContext(
   return {
     headSha,
     baseSha,
+    ...(data.state === "closed" && typeof data.merged === "boolean" && typeof data.draft === "boolean"
+      ? { confirmedClosed: true }
+      : {}),
     open: data.state === "open",
     merged: data.merged === true,
     draft: data.draft === true,
