@@ -36,6 +36,7 @@ import {
   shutdownServerObservability,
 } from "@/lib/server-observability";
 import { PROCESSABLE_JOB_KINDS, readPositiveIntEnv, runClaimedJob } from "./runner";
+import { listenForReleaseWake } from "./release-wake";
 import { tlsSelfTest } from "./tls-selftest";
 import { watchdogPass } from "./watchdog";
 
@@ -78,6 +79,7 @@ let shuttingDown = false;
 let shutdownPromise: Promise<void> | undefined;
 let wakeWebhookRetention: (() => void) | undefined;
 let wakeWebhookRedelivery: (() => void) | undefined;
+let releaseWake: ReturnType<typeof listenForReleaseWake> | undefined;
 let wakeHeartbeat: (() => void) | undefined;
 let activeWebhookRedeliveryController: AbortController | undefined;
 const activeRuns = new Set<Promise<unknown>>();
@@ -165,8 +167,16 @@ async function claimLoop(slot: number): Promise<void> {
     }
     if (outcome.status !== "claimed") {
       const backoff = nextClaimPollDelay(outcome.status, pollDelayState(idleDelayMs));
-      await sleep(jitter(backoff.sleepMs));
-      idleDelayMs = backoff.idleDelayMs;
+      const delay = jitter(backoff.sleepMs);
+      if (slot === 0 && outcome.status === "empty" && releaseWake) {
+        // The webhook may still be in transit. Restart the ordinary backoff
+        // so a poll just before enqueue does not cost another full idle wait.
+        const woken = await releaseWake.wait(delay);
+        idleDelayMs = woken ? POLL_INTERVAL_MS : backoff.idleDelayMs;
+      } else {
+        await sleep(delay);
+        idleDelayMs = backoff.idleDelayMs;
+      }
       continue;
     }
     const job = outcome.job;
@@ -213,6 +223,7 @@ async function shutdown(signal: string): Promise<void> {
     wakeWebhookRetention?.();
     wakeWebhookRedelivery?.();
     wakeHeartbeat?.();
+    releaseWake?.close();
 
     const drained = await waitForWorkerIdle(SHUTDOWN_DRAIN_MS);
     if (!drained) {
@@ -401,6 +412,11 @@ async function main(): Promise<void> {
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
+  const release = optionalEnv("POSTIL_RELEASE_SHA");
+  if (process.platform === "linux" && optionalEnv("POSTIL_MANAGED_RELEASE") === "1" &&
+      release && /^[0-9a-f]{40}$/.test(release)) {
+    releaseWake = listenForReleaseWake(release);
+  }
   const loops = Array.from({ length: CONCURRENCY }, (_, i) => claimLoop(i));
   loops.push(watchdogLoop());
   if (HEARTBEAT_INTERVAL_MS !== null) {

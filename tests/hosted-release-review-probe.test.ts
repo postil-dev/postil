@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { listenForReleaseWake } from "../src/worker/release-wake";
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { runInNewContext } from "node:vm";
@@ -157,6 +159,26 @@ async function simulate(attempts: readonly (readonly Observation[])[], options: 
 }
 
 describe("owned hosted release review probe", () => {
+  test.skipIf(process.platform !== "linux")("only a successful rerun wakes an idle target, never authorizes a source review", async () => {
+    const idle = listenForReleaseWake(target);
+    try {
+      await once(idle.server, "listening");
+      const rejected = idle.wait(100);
+      expect((await simulate([[row(101)]], { rerunStatus: 403 })).rerequests).toBe(1);
+      expect(await rejected).toBe(false);
+
+      const first = idle.wait(1000);
+      const result = await simulate([[row(101, { release_match: false })], [row(102)]]);
+      expect(await first).toBe(true);
+      expect(result.rerequests).toBe(2);
+      expect(JSON.parse(result.output).reviewId).toBe(102);
+      // The second hint arrived while busy. Do not bank it for later work.
+      expect(await idle.wait(25)).toBe(false);
+    } finally {
+      idle.close();
+    }
+  });
+
   test("matches the worker's actual version log and both terminal check IDs from that attempt", async () => {
     const accepted = await simulate([[row(101)]]);
     expect(accepted.errors).toBe(0);
@@ -218,6 +240,14 @@ describe("owned hosted release review probe", () => {
     expect(wrongRuntime.output).toBe("");
     expect(wrongRuntime.tokenMints).toBe(0);
     expect(wrongRuntime.rerequests).toBe(0);
+  });
+
+  test.each([5, 6, 7])("target claim number %i respects the six-request bound", async count => {
+    const attempts = Array.from({ length: count }, (_, i) => [row(101 + i, { release_match: i + 1 === count })]);
+    const result = await simulate(attempts);
+    expect(result.rerequests).toBe(Math.min(count, 6));
+    if (count <= 6) expect(JSON.parse(result.output).reviewId).toBe(100 + count);
+    else expect(result.output).toBe("");
   });
 
   test("three source-worker claims leave room for a completed target review", async () => {
