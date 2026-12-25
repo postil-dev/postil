@@ -677,9 +677,10 @@ async function handlePullRequest(
       return;
     }
   } else if (!live.open || live.merged || live.draft) {
-    // An edit can leave a draft unchanged. Only retry if the snapshots may disagree.
+    // A ready_for_review event contradicts a live draft even when the refs match.
     if (
-      action === "edited" && pr.draft === true && live.open && !live.merged && live.draft &&
+      (action === "edited" || action === "opened" || action === "reopened" || action === "synchronize") &&
+      pr.draft === true && live.open && !live.merged && live.draft &&
       headSha && headSha === live.headSha && baseSha && baseSha === live.baseSha &&
       comparePullRequestSnapshotTimes(pr.updated_at, live.updatedAt) === "equal"
     ) return;
