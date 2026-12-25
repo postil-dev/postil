@@ -1504,7 +1504,7 @@ describeDb("webhook handler behaviour", () => {
     expect(jobs.rows).toEqual([{ headSha: "new-head" }]);
   });
 
-  test("equal-time contradictions retry but matching draft edits finish once", async () => {
+  test("equal-time contradictions retry but matching draft events finish once", async () => {
     const orgId = await seedOrg();
     const cases = [
       {
@@ -1540,6 +1540,16 @@ describeDb("webhook handler behaviour", () => {
         eventDraft: true,
         expectedAttempts: 1,
       },
+      ...["opened", "reopened", "synchronize", "ready_for_review"].map((action, index) => ({
+        name: "draft-" + action,
+        action,
+        installationId: 263 + index,
+        githubRepoId: 7891 + index,
+        eventUpdatedAt: "2026-08-24T12:34:56Z",
+        liveUpdatedAt: "2026-08-24T12:34:56Z",
+        eventDraft: true,
+        expectedAttempts: action === "ready_for_review" ? 3 : 1,
+      })),
       {
         name: "draft-disagreement",
         installationId: 262,
@@ -1552,7 +1562,7 @@ describeDb("webhook handler behaviour", () => {
     ];
 
     for (const item of cases) {
-      const draftEdit = item.eventDraft !== undefined;
+      const draftCase = item.eventDraft !== undefined;
       const installation = await seedInstallation(orgId, item.installationId);
       await seedRepo(
         installation,
@@ -1562,9 +1572,9 @@ describeDb("webhook handler behaviour", () => {
       pullRequestReviewContext = {
         open: true,
         merged: false,
-        headSha: draftEdit ? "event-head" : "live-head",
+        headSha: draftCase ? "event-head" : "live-head",
         baseSha: "base",
-        draft: draftEdit,
+        draft: draftCase,
         updatedAt: item.liveUpdatedAt,
       };
       const deliveryId = `delivery-ref-${item.name}`;
@@ -1573,7 +1583,7 @@ describeDb("webhook handler behaviour", () => {
           await post(
             "pull_request",
             {
-              action: draftEdit ? "edited" : "synchronize",
+              action: "action" in item ? item.action : draftCase ? "edited" : "synchronize",
               installation: { id: item.installationId },
               repository: {
                 id: item.githubRepoId,
