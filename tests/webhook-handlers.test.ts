@@ -1504,6 +1504,54 @@ describeDb("webhook handler behaviour", () => {
     expect(jobs.rows).toEqual([{ headSha: "new-head" }]);
   });
 
+  test("edits to a confirmed closed pull request finish once unless snapshots disagree", async () => {
+    const orgId = await seedOrg();
+    const installation = await seedInstallation(orgId, 270);
+    await seedRepo(installation, 7900, "octo/closed-edit");
+    const edit = {
+      state: "closed", merged: false, draft: false, number: 15,
+      head: { sha: "head" }, base: { sha: "base" },
+      updated_at: "2026-08-24T12:34:56Z",
+    };
+    for (const [index, item] of [
+      { changes: {}, retry: false },
+      { changes: { merged: true }, merged: true, retry: false },
+      { changes: { state: "open" }, retry: true },
+      { changes: { merged: true }, retry: true },
+      { changes: { draft: true }, retry: true },
+      { changes: { base: { sha: "different" } }, retry: true },
+      { changes: { head: { sha: "different" } }, retry: true },
+      { changes: { updated_at: "2026-08-24T12:34:57Z" }, retry: true },
+      { changes: { updated_at: "2026-08-24T12:34:55Z" }, retry: false },
+      { changes: {}, unknownState: true, retry: true },
+    ].entries()) {
+      pullRequestReviewContext = {
+        open: false,
+        confirmedClosed: !item.unknownState,
+        merged: item.merged ?? false,
+        draft: false,
+        headSha: "head", baseSha: "base", updatedAt: edit.updated_at,
+      };
+      const delivery = `closed-edit-${index}`;
+      const payload = {
+        action: "edited",
+        installation: { id: 270 },
+        repository: { id: 7900, full_name: "octo/closed-edit", private: false },
+        pull_request: { ...edit, ...item.changes },
+      };
+      expect((await post("pull_request", payload, delivery)).status).toBe(200);
+      const result = await pool.query(
+        `SELECT status, attempts FROM jobs
+         WHERE kind = 'webhook-dispatch' AND payload->>'deliveryId' = $1`,
+        [delivery],
+      );
+      expect(result.rows).toEqual([{ status: item.retry ? "queued" : "done", attempts: 1 }]);
+      expect((await post("pull_request", payload, delivery)).status).toBe(200);
+      expect(pullRequestReviewContextFetchCount).toBe(index + 1);
+    }
+    expect((await pool.query("SELECT 1 FROM jobs WHERE kind = 'review'")).rowCount).toBe(0);
+  });
+
   test("equal-time contradictions retry but matching draft events finish once", async () => {
     const orgId = await seedOrg();
     const cases = [

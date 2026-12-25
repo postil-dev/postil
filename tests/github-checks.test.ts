@@ -434,6 +434,24 @@ describe("pull-request review context", () => {
     ).toBe("unknown");
   });
 
+  test("confirms closure only with explicit state and both status flags", async () => {
+    const closed = { state: "closed", merged: false, draft: false };
+    for (const [snapshot, confirmed] of [
+      [closed, true],
+      [{ ...closed, merged: true }, true],
+      [{ ...closed, state: "open" }, false],
+      [{ ...closed, state: "unknown" }, false],
+      [{ ...closed, state: undefined }, false],
+      [{ ...closed, merged: undefined }, false],
+      [{ ...closed, draft: undefined }, false],
+    ] as const) {
+      globalThis.fetch = (async (_input) =>
+        Response.json({ ...snapshot, head: { sha: "head" }, base: { sha: "base" } })) as typeof fetch;
+      const context = await getPullRequestReviewContext("token", "octo/repo", 7);
+      expect(context.confirmedClosed === true).toBe(confirmed);
+    }
+  });
+
   test("loads immutable refs and optional author identity", async () => {
     globalThis.fetch = (async (_input) =>
       Response.json({
