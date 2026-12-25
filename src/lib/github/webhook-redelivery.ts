@@ -387,6 +387,7 @@ async function persistPage(
   sweepStartedAt: Date,
 ): Promise<{ candidates: Candidate[]; recovered: number; exhausted: number }> {
   for (const delivery of deliveries) {
+    // The monitor ages terminal failures by updated_at. A rescan only refreshes observed_at for them.
     const deliveryOutcome = outcome(delivery);
     await client.query(
       `INSERT INTO github_webhook_delivery_recoveries
@@ -400,7 +401,11 @@ async function persistPage(
              outcome = EXCLUDED.outcome,
              status_code = EXCLUDED.status_code,
              observed_at = EXCLUDED.observed_at,
-             updated_at = EXCLUDED.updated_at`,
+             updated_at = CASE
+               WHEN github_webhook_delivery_recoveries.request_state IN ('terminal', 'exhausted')
+                 THEN github_webhook_delivery_recoveries.updated_at
+               ELSE EXCLUDED.updated_at
+             END`,
       [
         delivery.id,
         delivery.guid,

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 
 import type { Pool } from "pg";
+import { runDatabaseMonitoringChecks } from "@/lib/private-monitoring";
 
 import { createEphemeralDatabase, type EphemeralDatabase } from "./ephemeral-database";
 import { runWebhookRedeliveryPass } from "@/lib/github/webhook-redelivery";
@@ -345,6 +346,40 @@ describeDb("GitHub App webhook redelivery", () => {
     });
     expect(third.requested).toBe(0);
     expect(thirdCalls.map((call) => call.method)).toEqual(["GET"]);
+  });
+
+  test("a rescan does not make an old terminal redelivery failure recent again", async () => {
+    const now = new Date();
+    const failureTime = new Date(now.getTime() - 31 * 60_000);
+    const delivery = failedDelivery({
+      delivered_at: new Date(failureTime.getTime() - 120_000).toISOString(),
+    });
+    const first = await runWebhookRedeliveryPass(pool, {
+      now: failureTime,
+      appJwt: "test-jwt",
+      fetchImpl: fetchQueue([page([delivery]), new Response(null, { status: 404 })], []),
+    });
+    expect(first.terminal).toBe(1);
+
+    const terminalCheck = async () => (await runDatabaseMonitoringChecks(pool))
+      .find((check) => check.key === "webhook-recovery-terminal");
+    expect(await terminalCheck()).toMatchObject({ healthy: true });
+    const rescan = await runWebhookRedeliveryPass(pool, {
+      now,
+      appJwt: "test-jwt",
+      fetchImpl: fetchQueue([page([delivery])], []),
+    });
+    expect(rescan.requested).toBe(0);
+    expect(await terminalCheck()).toMatchObject({ healthy: true });
+
+    const fresh = failedDelivery({ ...delivery, id: 102, guid: "new-failure" });
+    const next = await runWebhookRedeliveryPass(pool, {
+      now: new Date(now.getTime() + 1_000),
+      appJwt: "test-jwt",
+      fetchImpl: fetchQueue([page([fresh]), new Response(null, { status: 404 })], []),
+    });
+    expect(next.terminal).toBe(1);
+    expect(await terminalCheck()).toMatchObject({ healthy: false });
   });
 
   test("persists a bounded pagination cursor and resumes it on the next pass", async () => {

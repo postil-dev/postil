@@ -106,6 +106,16 @@ export const remoteReviewProgram = String.raw`(async () => {
   if(!Number.isSafeInteger(watermark)||watermark<0)throw Error('invalid watermark');
   if(input.phase==='request'){
     await rerequest(token);
+    // Only nudge the normal idle claim loop on this machine. No listener
+    // (older release or busy startup) must not turn a 201 into a replay.
+    try {
+      await new Promise(resolve=>{
+        const socket=require('node:net').createConnection('\0postil-release-'+input.target);
+        socket.on('error',()=>socket.destroy());
+        socket.once('close',()=>resolve());
+        socket.setTimeout(250,()=>socket.destroy());
+      });
+    } catch {}
     await db.end();respond('waiting',{watermark});return;
   }
   const rows=await observations(watermark);
