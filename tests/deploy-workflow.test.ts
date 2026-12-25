@@ -490,17 +490,18 @@ describe("managed deployment contract", () => {
     }
   });
 
+  test.each(["a0", "a2"])("a mixed first-phase rollback fails when %s cannot be restored", failedId => {
+    const failed = runStep("rollback", mixedFleet(), fleet(), deployedSecrets, undefined,
+      mixedFleet(), undefined, { TEST_FAIL_UPDATE_ID: failedId });
+    expect(failed.code).not.toBe(0);
+  });
+
   test("a mixed first-phase fleet restores both changed machines under the workflow rollback", () => {
-    for (const failedId of ["a0", "a2"]) {
-      const failed = runStep("rollback", mixedFleet(), fleet(), deployedSecrets, undefined,
-        mixedFleet(), undefined, { TEST_FAIL_UPDATE_ID: failedId });
-      expect(failed.code).not.toBe(0);
-      const recovered = runStep("rollback", mixedFleet(), fleet(), deployedSecrets);
-      expect(recovered.code, recovered.error).toBe(0);
-      expect(recovered.updates).toContain("machine update a0");
-      expect(recovered.updates).toContain("machine update a2");
-      expect(recovered.machines.every((machine: ReturnType<typeof fleet>[number]) => machine.image_ref.digest === digest && machine.release === sourceSha)).toBe(true);
-    }
+    const recovered = runStep("rollback", mixedFleet(), fleet(), deployedSecrets);
+    expect(recovered.code, recovered.error).toBe(0);
+    expect(recovered.updates).toContain("machine update a0");
+    expect(recovered.updates).toContain("machine update a2");
+    expect(recovered.machines.every((machine: ReturnType<typeof fleet>[number]) => machine.image_ref.digest === digest && machine.release === sourceSha)).toBe(true);
   });
 
   test("generated mutation and proof failures recover every partial native rolling prefix", () => {
@@ -1405,7 +1406,7 @@ describe("managed deployment contract", () => {
     expect(targetResult.machines).toEqual(fleet());
   });
 
-  test("recovers both unhealthy peers in each group one at a time", () => {
+  function unhealthyPeers() {
     const machines = fleet();
     for (const machine of machines.filter(machine => machine.config.metadata.fly_process_group !== "monitor")) {
       machine.state = "stopped";
@@ -1413,21 +1414,30 @@ describe("managed deployment contract", () => {
       machine.config.image = `registry.fly.io/postil-web@${machine.image_ref.digest}`;
       machine.release = targetSha;
     }
-    const result = runStep("rollback", machines);
+    return machines;
+  }
+
+  test("recovers both unhealthy peers in each group one at a time", () => {
+    const result = runStep("rollback", unhealthyPeers());
     expect(result.code, result.error).toBe(0);
     expect(result.updates.trim().split("\n")).toEqual(["a0", "a1", "a2", "a4"].map(id =>
       `machine update ${id} --app postil-web --machine-config [private] --wait-timeout 120 --yes`));
     expect(result.machines).toEqual(fleet());
+  });
 
-    for (const environment of [{ TEST_FAIL_UPDATE_ID: "a0" }, { TEST_LEAVE_UNHEALTHY_ID: "a0" }] as Record<string, string>[]) {
+  test.each(["TEST_FAIL_UPDATE_ID", "TEST_LEAVE_UNHEALTHY_ID"])(
+    "halts unhealthy peer recovery before the second peer on %s", failure => {
+      const machines = unhealthyPeers();
       const failed = runStep("rollback", structuredClone(machines), fleet(), stagedSecrets, undefined,
-        structuredClone(machines), undefined, environment);
+        machines, undefined, { [failure]: "a0" });
       expect(failed.code).not.toBe(0);
       expect(failed.updates.trim().split("\n")).toHaveLength(15);
       expect(failed.updates).not.toContain("machine update a1");
-    }
+    },
+  );
 
-    const unauthorized = structuredClone(machines);
+  test("refuses unhealthy peer recovery with an unapproved machine", () => {
+    const unauthorized = unhealthyPeers();
     unauthorized.push({ ...structuredClone(unauthorized[0]!), id: "a5" });
     const rejected = runStep("rollback", unauthorized);
     expect(rejected.code).not.toBe(0);
