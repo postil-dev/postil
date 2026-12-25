@@ -669,17 +669,18 @@ describe("drainQueueOnce", () => {
     expect(webhook).toContain("await drainWebhookDispatch(deliveryId");
   });
 
-  test("leaves managed review claims to workers that drain on shutdown", async () => {
+  test("leaves managed review and gate sync claims to workers that drain on shutdown", async () => {
     process.env.POSTIL_MANAGED_RELEASE = "1";
     await drainQueueOnce("managed-drain", { maxJobs: 1 });
     expect(feedbackScheduling).toEqual([false]);
     expect(claimCapabilities).toEqual([
       WEB_PROCESSABLE_JOB_KINDS.filter(
-        (kind) => kind !== "review" && kind !== "review-feedback",
+        (kind) => kind !== "review" && kind !== "review-feedback" && kind !== "gate-state-sync",
       ),
     ]);
     expect(PROCESSABLE_JOB_KINDS).toContain("review");
     expect(PROCESSABLE_JOB_KINDS).toContain("review-feedback");
+    expect(PROCESSABLE_JOB_KINDS).toContain("gate-state-sync");
     expect(claimOptions).toEqual([{ excludePrivateWorkerRehearsals: true }]);
   });
 

@@ -123,10 +123,10 @@ export const WEB_PROCESSABLE_JOB_KINDS = [
 ] as const;
 
 // Background drains can run in either process group, outside the worker's
-// shutdown tracking. Only a dedicated claim loop can abort and requeue a
-// hosted review before a rolling restart leaves it waiting for the watchdog.
+// shutdown tracking. Keep reviews and gate updates on dedicated slots so
+// shutdown can wait for their claims and requeue any it interrupts.
 const MANAGED_DRAIN_JOB_KINDS = WEB_PROCESSABLE_JOB_KINDS.filter(
-  (kind) => kind !== "review" && kind !== FEEDBACK_REVIEW_JOB_KIND,
+  (kind) => kind !== "review" && kind !== FEEDBACK_REVIEW_JOB_KIND && kind !== "gate-state-sync",
 );
 
 export const PROCESSABLE_JOB_KINDS = [
