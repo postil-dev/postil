@@ -26,7 +26,10 @@ export type OperationalFailureClass =
   | "monitor_heartbeat_delivery_failed"
   | "monitor_notification_failed";
 export type OperationalState = "worker_started" | "monitor_started";
-export type OperationalWarning = "job_retrying" | "webhook_recovery_retrying";
+export type OperationalWarning =
+  | "job_retrying"
+  | "webhook_recovery_retrying"
+  | "job_ended_expectedly";
 
 type OperationalLogEvent =
   | "postil.web.request.failed"
@@ -34,6 +37,7 @@ type OperationalLogEvent =
   | "postil.worker.boot.failed"
   | "postil.job.permanently_failed"
   | "postil.job.retrying"
+  | "postil.job.ended_expectedly"
   | "postil.webhook.recovery.failed"
   | "postil.webhook.recovery.retrying"
   | "postil.model.incident"
@@ -125,9 +129,15 @@ const STATE_EVENTS: Record<OperationalState, OperationalLogEvent> = {
   monitor_started: "postil.monitor.started",
 };
 
-const WARNING_EVENTS: Record<OperationalWarning, OperationalLogEvent> = {
-  job_retrying: "postil.job.retrying",
-  webhook_recovery_retrying: "postil.webhook.recovery.retrying",
+const WARNING_EVENTS: Record<
+  OperationalWarning,
+  { event: OperationalLogEvent; outcome: "retrying" | "expected" }
+> = {
+  job_retrying: { event: "postil.job.retrying", outcome: "retrying" },
+  webhook_recovery_retrying: { event: "postil.webhook.recovery.retrying", outcome: "retrying" },
+  // A job that ended on a documented bound. Reported as a warning so the volume
+  // stays visible without entering error tracking as a service failure.
+  job_ended_expectedly: { event: "postil.job.ended_expectedly", outcome: "expected" },
 };
 
 const SYSTEM_DISTINCT_ID = "postil-system";
@@ -287,8 +297,8 @@ export class ServerObservability {
   }
 
   reportWarning(warning: OperationalWarning): void {
-    this.emitLog(WARNING_EVENTS[warning], SeverityNumber.WARN, "WARN", {
-      outcome: "retrying",
+    this.emitLog(WARNING_EVENTS[warning].event, SeverityNumber.WARN, "WARN", {
+      outcome: WARNING_EVENTS[warning].outcome,
       sampleRate: this.warnSampleRate,
       timestamp: this.now(),
     });
@@ -350,7 +360,7 @@ export class ServerObservability {
     options: {
       failureClass?: OperationalFailureClass;
       incident?: OperationalModelIncidentClassification;
-      outcome: "success" | "retrying" | "recovered" | "failure";
+      outcome: "success" | "retrying" | "recovered" | "failure" | "expected";
       sampleRate: number;
       timestamp: number;
     },

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { SeverityNumber } from "@opentelemetry/api-logs";
 import type { LogRecordExporter, ReadableLogRecord } from "@opentelemetry/sdk-logs";
 
 import {
@@ -151,6 +152,32 @@ describe("server operational observability", () => {
     expect(JSON.stringify(exporter.records)).not.toContain(
       "private heartbeat endpoint details",
     );
+  });
+
+  test("logs a job that ended on a documented bound as a warning with an expected outcome", async () => {
+    const exporter = new RetainingLogExporter();
+    const observability = new ServerObservability({
+      processGroup: "worker",
+      environment: {
+        POSTHOG_LOG_CAPTURE: "1",
+        POSTHOG_PROJECT_TOKEN: TOKEN,
+        POSTHOG_LOG_WARN_SAMPLE_RATE: "1",
+      },
+      now: () => NOW,
+      logExporter: exporter,
+    });
+
+    observability.reportWarning("job_ended_expectedly");
+    await observability.shutdown();
+
+    const records = exporter.getFinishedLogRecords();
+    expect(records.map((record) => [record.eventName, record.severityNumber, record.attributes])).toEqual([
+      [
+        "postil.job.ended_expectedly",
+        SeverityNumber.WARN,
+        { "event.name": "postil.job.ended_expectedly", outcome: "expected" },
+      ],
+    ]);
   });
 
   test("exports only fixed model-incident classifications from hostile objects", async () => {
