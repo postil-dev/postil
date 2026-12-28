@@ -67,6 +67,7 @@ import {
   type BillingContactVerificationJobPayload,
 } from "./billing-contact-verification";
 import { isForgeTargetGoneError, isPermanentFailure } from "./failure-classifier";
+import { isExpectedJobOutcome } from "@/lib/expected-job-outcomes";
 import { runGithubReactionJob } from "./github-reaction";
 import { runHostedProviderKeyLifecycleJob } from "./hosted-provider-key-lifecycle";
 import { runGateStateSyncJob } from "./gate-state-sync";
@@ -516,7 +517,11 @@ export async function runClaimedJob(
       `[${label}] job ${job.id} ${outcome}${permanent ? " (permanent)" : ""}: ${message}`,
     );
     if (outcome === "failed" || outcome === "exhausted") {
-      reportOperationalFailure(processGroup, "job_permanently_failed", err);
+      if (isExpectedJobOutcome(err)) {
+        reportOperationalWarning(processGroup, "job_ended_expectedly");
+      } else {
+        reportOperationalFailure(processGroup, "job_permanently_failed", err);
+      }
     } else if (outcome === "retried") {
       reportOperationalWarning(processGroup, "job_retrying");
     }

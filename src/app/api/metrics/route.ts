@@ -4,6 +4,7 @@ import type { QueryConfig, QueryResultRow } from "pg";
 import { getPool } from "@/lib/db";
 import { optionalEnv } from "@/lib/env";
 import { bearerMatches } from "@/lib/metrics-auth";
+import { isNotExpectedJobOutcomeSql } from "@/lib/expected-job-outcomes";
 import { OPERATIONAL_REVIEW_FAILURE_SQL } from "@/lib/review-outcome";
 
 export const runtime = "nodejs";
@@ -700,7 +701,9 @@ async function collectDatabaseMetrics(
          WHERE status = 'failed'
            -- Queue terminal transitions stamp run_after with their completion
            -- time because failed jobs no longer use it for scheduling.
-           AND run_after >= now() - interval '30 minutes') AS failed_job
+           AND run_after >= now() - interval '30 minutes'
+           -- A job that ended on a documented bound is not a queue failure.
+           AND ${isNotExpectedJobOutcomeSql("last_error")}) AS failed_job
     `),
     query<{ key: string; recovered: boolean; count: string }>(`
       SELECT key, recovered, count(*)::text AS count

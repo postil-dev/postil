@@ -14,6 +14,7 @@ import {
   deliverPrivateMonitoringNotification,
   failPrivateMonitoringPass,
   finishPrivateMonitoringPass,
+  heartbeatFailureDue,
   markMonitorPassAlertSent,
   recordMonitorPassFailure,
   recordMonitorPassSuccess,
@@ -56,6 +57,7 @@ let monitorFailureState: MonitorPassFailureState = {
   failuresInBucket: 0,
   lastAlertBucket: null,
 };
+let heartbeatFailureReportedAt: number | null = null;
 
 async function main(): Promise<void> {
   validateEnv("monitor");
@@ -191,12 +193,17 @@ async function main(): Promise<void> {
           url: heartbeatUrl,
           instanceId: owner,
         });
+        heartbeatFailureReportedAt = null;
       } catch (error) {
-        reportOperationalFailure(
-          "monitor",
-          "monitor_heartbeat_delivery_failed",
-          error,
-        );
+        const now = Date.now();
+        if (heartbeatFailureDue(heartbeatFailureReportedAt, now)) {
+          heartbeatFailureReportedAt = now;
+          reportOperationalFailure(
+            "monitor",
+            "monitor_heartbeat_delivery_failed",
+            error,
+          );
+        }
         console.error(
           `[monitor] heartbeat delivery failed: ${redactSecrets(error)}`,
         );

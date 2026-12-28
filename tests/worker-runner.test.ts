@@ -575,6 +575,40 @@ describe("drainQueueOnce", () => {
     expect(operationalFailures).toEqual(["job_permanently_failed"]);
   });
 
+  test("reports a job ended by a documented bound as a warning, not a failure", async () => {
+    reviewRun = async () => {
+      throw new MockPermanentJobError(
+        "review feedback context identity or bounds are invalid: exceeds 20 actionable threads",
+      );
+    };
+
+    await runClaimedJob(reviewJob(8), "worker 0", "worker");
+
+    // The job still ends in the failed state; only its classification changes.
+    expect(failed).toEqual([
+      {
+        id: 8,
+        error: "review feedback context identity or bounds are invalid: exceeds 20 actionable threads",
+      },
+    ]);
+    expect(permanentFailures).toEqual([8]);
+    expect(operationalFailures).toEqual([]);
+    expect(operationalWarnings).toEqual(["job_ended_expectedly"]);
+  });
+
+  test("still reports an invalid feedback context without a bound as a failure", async () => {
+    reviewRun = async () => {
+      throw new MockPermanentJobError(
+        "review feedback context identity or bounds are invalid",
+      );
+    };
+
+    await runClaimedJob(reviewJob(8), "worker 0", "worker");
+
+    expect(operationalFailures).toEqual(["job_permanently_failed"]);
+    expect(operationalWarnings).toEqual([]);
+  });
+
   test("worker shutdown drains, interrupts, and requeues only owned claims", () => {
     const worker = readFileSync("src/worker/index.ts", "utf8");
     const fly = readFileSync("fly.toml", "utf8");

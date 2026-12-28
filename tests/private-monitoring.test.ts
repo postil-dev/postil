@@ -21,6 +21,7 @@ import {
   deliverExternalMonitorHeartbeat,
   deliverPrivateMonitoringNotification,
   finishPrivateMonitoringPass,
+  heartbeatFailureDue,
   getPrivateMonitoringDashboard,
   markMonitorPassAlertSent,
   matchingMonitoringDeliveryReceipt,
@@ -807,6 +808,33 @@ describeDb("failed-job notification threshold", () => {
     } finally {
       await pool.query("DELETE FROM jobs WHERE id = ANY($1::int[])", [jobs.rows.map((job) => job.id)]);
     }
+  });
+
+  test("does not count a job ended by a documented bound as a failed job", async () => {
+    const jobs = await pool.query<{ id: number }>(
+      `INSERT INTO jobs (kind, payload, status, run_after, last_error)
+       VALUES ('review-feedback', '{}', 'failed', now(),
+               'review feedback context identity or bounds are invalid: exceeds 20 actionable threads'),
+              ('review-feedback', '{}', 'failed', now(), 'provider rejected the request')
+       RETURNING id`,
+    );
+    try {
+      let checks = await runDatabaseMonitoringChecks(pool);
+      expect(checks.find((check) => check.key === "failed-jobs")).toMatchObject({ healthy: false });
+      await pool.query("DELETE FROM jobs WHERE id = $1", [jobs.rows[1]!.id]);
+      checks = await runDatabaseMonitoringChecks(pool);
+      expect(checks.find((check) => check.key === "failed-jobs")).toMatchObject({ healthy: true });
+    } finally {
+      await pool.query("DELETE FROM jobs WHERE id = ANY($1::int[])", [jobs.rows.map((job) => job.id)]);
+    }
+  });
+
+  test("reports a failed heartbeat delivery when it starts and then every six hours", () => {
+    const sixHours = 6 * 60 * 60 * 1000;
+    expect(heartbeatFailureDue(null, 0)).toBe(true);
+    expect(heartbeatFailureDue(0, 1)).toBe(false);
+    expect(heartbeatFailureDue(0, sixHours - 1)).toBe(false);
+    expect(heartbeatFailureDue(0, sixHours)).toBe(true);
   });
 
   for (const seed of [7, 41, 137, 2026]) {

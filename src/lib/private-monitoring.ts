@@ -17,6 +17,7 @@ import { redactSecrets } from "@/lib/redact";
 import { getInstallationToken } from "@/lib/github/app-auth";
 import { listOpenPullRequestHeadsPage, type OpenPullRequestHead } from "@/lib/github/checks";
 import { OPERATIONAL_REVIEW_FAILURE_SQL } from "@/lib/review-outcome";
+import { isNotExpectedJobOutcomeSql } from "@/lib/expected-job-outcomes";
 import type { TransactionalEmailContent } from "@/lib/transactional-email";
 
 const deliverySchema = z.object({
@@ -439,6 +440,24 @@ export async function deliverExternalMonitorHeartbeat(
   );
   await recordHeartbeatDeliveryError(pool, null, now);
   return "delivered";
+}
+
+/**
+ * Error tracking hears about a failed heartbeat delivery when it starts and
+ * then at most this often while it continues. The stale-delivery monitor check
+ * stays the channel that alerts on it, and the delivery error stays recorded in
+ * the monitor state.
+ */
+export const HEARTBEAT_FAILURE_REPORT_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export function heartbeatFailureDue(
+  lastReportedAt: number | null,
+  now: number,
+): boolean {
+  return (
+    lastReportedAt === null ||
+    now - lastReportedAt >= HEARTBEAT_FAILURE_REPORT_INTERVAL_MS
+  );
 }
 
 async function recordHeartbeatDeliveryError(
@@ -1078,9 +1097,12 @@ export async function runDatabaseMonitoringChecks(
              WHERE incident ->> 'category' = 'invalidOutput'
                AND incident ->> 'recovered' = 'false'
            )) AS invalid_outputs,
+      -- A job that ended on a documented bound is the product working as
+      -- designed, so it does not count as a queue failure here.
       (SELECT count(*)::text FROM jobs
          WHERE status = 'failed'
-           AND run_after >= now() - interval '30 minutes') AS failed_jobs
+           AND run_after >= now() - interval '30 minutes'
+           AND ${isNotExpectedJobOutcomeSql("last_error")}) AS failed_jobs
   `);
   const row = result.rows[0];
   if (!row) throw new Error("private monitoring database query returned no row");
