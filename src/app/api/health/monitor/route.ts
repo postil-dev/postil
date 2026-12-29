@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getPool } from "@/lib/db";
+import { monitorHeartbeatEnabled } from "@/lib/env";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,7 +17,9 @@ interface MonitorHealthRow {
 }
 
 export async function GET(): Promise<NextResponse> {
+  let heartbeatEnabled: boolean | undefined;
   try {
+    heartbeatEnabled = monitorHeartbeatEnabled();
     const result = await withTimeout(
       getPool().query<MonitorHealthRow>(`
         SELECT
@@ -45,12 +48,11 @@ export async function GET(): Promise<NextResponse> {
     if (!row) throw new Error("monitor health query returned no row");
     const process = componentState(row.process_age_seconds);
     const collection = componentState(row.collection_age_seconds);
-    const heartbeatDelivery = componentState(
-      row.heartbeat_delivery_age_seconds,
-    );
-    const ok = [process, collection, heartbeatDelivery].every(
-      (state) => state === "up",
-    );
+    const heartbeatDelivery = heartbeatEnabled
+      ? componentState(row.heartbeat_delivery_age_seconds)
+      : "disabled";
+    const ok = process === "up" && collection === "up" &&
+      (heartbeatDelivery === "up" || heartbeatDelivery === "disabled");
     return NextResponse.json(
       { ok, monitor: { process, collection, heartbeatDelivery } },
       { status: ok ? 200 : 503, headers: { "cache-control": "no-store" } },
@@ -62,7 +64,7 @@ export async function GET(): Promise<NextResponse> {
         monitor: {
           process: "unknown",
           collection: "unknown",
-          heartbeatDelivery: "unknown",
+          heartbeatDelivery: heartbeatEnabled === false ? "disabled" : "unknown",
         },
       },
       { status: 503, headers: { "cache-control": "no-store" } },

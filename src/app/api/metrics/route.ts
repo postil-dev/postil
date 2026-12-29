@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import type { QueryConfig, QueryResultRow } from "pg";
 
 import { getPool } from "@/lib/db";
-import { optionalEnv } from "@/lib/env";
+import { monitorHeartbeatEnabled, optionalEnv } from "@/lib/env";
 import { bearerMatches } from "@/lib/metrics-auth";
 import { isNotExpectedJobOutcomeSql } from "@/lib/expected-job-outcomes";
 import { OPERATIONAL_REVIEW_FAILURE_SQL } from "@/lib/review-outcome";
@@ -119,6 +119,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     ),
   ]);
 
+  const heartbeatEnabled = monitorHeartbeatEnabled();
   const lines: string[] = [
     "# HELP postil_database_up Database dependency reachability.",
     "# TYPE postil_database_up gauge",
@@ -151,12 +152,15 @@ export async function GET(request: Request): Promise<NextResponse> {
       "# HELP postil_private_monitor_collection_fresh Whether a private monitoring pass completed less than 15 minutes ago.",
       "# TYPE postil_private_monitor_collection_fresh gauge",
       `postil_private_monitor_collection_fresh ${dbMetrics.privateMonitorCollectionAgeSeconds < 900 ? 1 : 0}`,
+      "# HELP postil_monitor_heartbeat_delivery_enabled Whether external dead-man heartbeat delivery is enabled by configuration.",
+      "# TYPE postil_monitor_heartbeat_delivery_enabled gauge",
+      `postil_monitor_heartbeat_delivery_enabled ${heartbeatEnabled ? 1 : 0}`,
       "# HELP postil_monitor_heartbeat_delivery_age_seconds Age of the latest successful external dead-man heartbeat delivery, or 2147483647 when none succeeded.",
       "# TYPE postil_monitor_heartbeat_delivery_age_seconds gauge",
       `postil_monitor_heartbeat_delivery_age_seconds ${dbMetrics.privateMonitorHeartbeatDeliveryAgeSeconds}`,
-      "# HELP postil_monitor_heartbeat_delivery_fresh Whether an external dead-man heartbeat was delivered less than 15 minutes ago.",
+      "# HELP postil_monitor_heartbeat_delivery_fresh Whether external dead-man heartbeat delivery is enabled and was accepted less than 15 minutes ago.",
       "# TYPE postil_monitor_heartbeat_delivery_fresh gauge",
-      `postil_monitor_heartbeat_delivery_fresh ${dbMetrics.privateMonitorHeartbeatDeliveryAgeSeconds < 900 ? 1 : 0}`,
+      `postil_monitor_heartbeat_delivery_fresh ${heartbeatEnabled && dbMetrics.privateMonitorHeartbeatDeliveryAgeSeconds < 900 ? 1 : 0}`,
       "# HELP postil_private_monitor_consecutive_failed_passes Private monitoring passes failed since the latest completed pass.",
       "# TYPE postil_private_monitor_consecutive_failed_passes gauge",
       `postil_private_monitor_consecutive_failed_passes ${dbMetrics.privateMonitorConsecutiveFailedPasses}`,

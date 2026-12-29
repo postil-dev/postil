@@ -125,6 +125,33 @@ describe("/api/health/dependencies", () => {
 });
 
 describe("/api/health/monitor", () => {
+  test("discloses disabled delivery while still requiring process and collection freshness", async () => {
+    const previous = process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED;
+    process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = "0";
+    try {
+      for (const [processAge, collectionAge, status] of [
+        ["30", "45", 200], ["901", "45", 503], ["30", "2147483647", 503],
+      ] as const) {
+        queryImpl = async () => ({ rows: [{
+          process_age_seconds: processAge,
+          collection_age_seconds: collectionAge,
+          heartbeat_delivery_age_seconds: "2147483647",
+        }] });
+        const response = await monitorRoute.GET();
+        expect(response.status).toBe(status);
+        expect((await response.json()).monitor.heartbeatDelivery).toBe("disabled");
+      }
+      queryImpl = async () => { throw new Error("unavailable"); };
+      const response = await monitorRoute.GET();
+      expect(response.status).toBe(503);
+      expect((await response.json()).monitor.heartbeatDelivery).toBe("disabled");
+      process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = "off";
+      expect((await monitorRoute.GET()).status).toBe(503);
+    } finally {
+      restoreEnvironmentVariable("POSTIL_MONITOR_HEARTBEAT_ENABLED", previous);
+    }
+  });
+
   test("reports healthy only when process, collection, and heartbeat delivery are fresh", async () => {
     queryImpl = async (text: string) => {
       expect(text).toContain("component = 'monitor'");
@@ -1117,6 +1144,43 @@ exit "${"${stale_found}"}"
     expect(evaluate(1, 901)).toBe(1);
     expect(evaluate(null, 900)).toBe(1);
     expect(evaluate(1, null)).toBe(1);
+  });
+
+  test("workflow skips only explicitly disabled external delivery and preserves internal freshness checks", async () => {
+    const source = await readFile(new URL("../.github/workflows/production-monitor.yml", import.meta.url), "utf8");
+    const workflow = parse(source) as { jobs: { smoke: { steps: Array<{ name: string; run?: string }> } } };
+    const run = workflow.jobs.smoke.steps.find((step) => step.name === "Check public endpoints")!.run!;
+    const start = run.indexOf('stale_found="${monitor_health_failed}"');
+    const end = run.indexOf("# A running review", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const workingDirectory = mkdtempSync(join(tmpdir(), "postil-heartbeat-switch-"));
+    mkdirSync(join(workingDirectory, ".cache"));
+    try {
+      for (const [enabled, delivered, processFresh, collectionFresh, expected] of [
+        ["0", "0", "1", "1", "0"],
+        ["0", "0", "0", "1", "1"],
+        ["0", "0", "1", "0", "1"],
+        ["1", "0", "1", "1", "1"],
+        ["1", "1", "1", "1", "0"],
+        [undefined, "0", "1", "1", "1"],
+      ]) {
+        writeFileSync(join(workingDirectory, ".cache/metrics.out"), [
+          `postil_private_monitor_heartbeat_fresh ${processFresh}`,
+          `postil_private_monitor_collection_fresh ${collectionFresh}`,
+          `postil_monitor_heartbeat_delivery_fresh ${delivered}`,
+          ...(enabled === undefined ? [] : [`postil_monitor_heartbeat_delivery_enabled ${enabled}`]),
+        ].join("\n") + "\n");
+        const result = spawnSync("bash", ["-ec", `monitor_health_failed=0\n${run.slice(start, end)}\nprintf 'result=%s' "$stale_found"`], {
+          cwd: workingDirectory, encoding: "utf8",
+        });
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain(`result=${expected}`);
+        if (enabled === "0") expect(result.stdout).toContain("explicitly disabled");
+      }
+    } finally {
+      rmSync(workingDirectory, { recursive: true, force: true });
+    }
   });
 
   test("collects metrics before failing an unhealthy monitor probe", async () => {
