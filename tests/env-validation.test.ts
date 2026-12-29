@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   configuredWorkerHeartbeatIntervalMs,
   hostedInferenceEnabled,
+  monitorHeartbeatEnabled,
   validateEnv,
 } from "@/lib/env";
 
@@ -34,6 +35,7 @@ const MANAGED_ENV = [
   "BREVO_API_KEY",
   "WORKER_HEARTBEAT_INTERVAL_MS",
   "POSTIL_MONITOR_ALERT_STATE_PATH",
+  "POSTIL_MONITOR_HEARTBEAT_ENABLED",
   "OPENROUTER_MANAGEMENT_API_KEY",
   "POSTIL_OPENROUTER_DEVELOPMENT_KEY_NAME",
   "POSTIL_OPENROUTER_PRODUCTION_KEY_NAME",
@@ -60,6 +62,19 @@ afterEach(() => {
 });
 
 describe("worker startup environment validation", () => {
+  test("defaults external heartbeat delivery on and accepts only exact binary values", () => {
+    delete process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED;
+    expect(monitorHeartbeatEnabled()).toBe(true);
+    process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = "0";
+    expect(monitorHeartbeatEnabled()).toBe(false);
+    process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = "1";
+    expect(monitorHeartbeatEnabled()).toBe(true);
+    for (const value of ["false", "true", "off", "2", "", " 0", "1 "]) {
+      process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = value;
+      expect(() => monitorHeartbeatEnabled()).toThrow(/must be 0 or 1/);
+    }
+  });
+
   test("keeps worker heartbeats disabled until explicitly configured", () => {
     delete process.env.WORKER_HEARTBEAT_INTERVAL_MS;
     expect(configuredWorkerHeartbeatIntervalMs()).toBeNull();
@@ -304,6 +319,13 @@ describe("web startup environment validation", () => {
     process.env.POSTIL_OPENROUTER_EMERGENCY_KEY_NAME = "emergency-test-key";
 
     expect(() => validateEnv("monitor")).not.toThrow();
+    process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = "0";
+    expect(() => validateEnv("monitor")).not.toThrow();
+    expect(() => validateEnv("web")).not.toThrow();
+    process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = "off";
+    expect(() => validateEnv("monitor")).toThrow(/POSTIL_MONITOR_HEARTBEAT_ENABLED must be 0 or 1/);
+    expect(() => validateEnv("web")).toThrow(/POSTIL_MONITOR_HEARTBEAT_ENABLED must be 0 or 1/);
+    process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = "1";
     delete process.env.BREVO_API_KEY;
     expect(() => validateEnv("monitor")).toThrow(/BREVO_API_KEY/);
     process.env.BREVO_API_KEY = "brevo-test-key";

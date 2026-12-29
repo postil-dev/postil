@@ -13,6 +13,7 @@ import {
   type OperatorNotificationTransport,
   type NotificationDelivery,
 } from "@/lib/operator-notifications";
+import { monitorHeartbeatEnabled } from "@/lib/env";
 import { redactSecrets } from "@/lib/redact";
 import { getInstallationToken } from "@/lib/github/app-auth";
 import { listOpenPullRequestHeadsPage, type OpenPullRequestHead } from "@/lib/github/checks";
@@ -401,7 +402,7 @@ export async function deliverExternalMonitorHeartbeat(
     fetchImpl?: Fetch;
   },
 ): Promise<"disabled" | "delivered"> {
-  if (!options.url) return "disabled";
+  if (!monitorHeartbeatEnabled() || !options.url) return "disabled";
   const url = new URL(options.url);
   if (url.protocol !== "https:" || url.username || url.password) {
     throw new Error(
@@ -927,6 +928,7 @@ export async function runDatabaseMonitoringChecks(
 ): Promise<PrivateMonitoringCheck[]> {
   const workerHeartbeatMaxAgeSeconds =
     options.workerHeartbeatMaxAgeSeconds ?? 180;
+  const externalHeartbeatEnabled = monitorHeartbeatEnabled();
   const externalHeartbeatConfigured = options.externalHeartbeatConfigured ?? false;
   if (
     !Number.isSafeInteger(workerHeartbeatMaxAgeSeconds) ||
@@ -1146,11 +1148,16 @@ export async function runDatabaseMonitoringChecks(
       group: "monitoring",
       severity: "critical",
       healthy:
+        !externalHeartbeatEnabled ||
         !externalHeartbeatConfigured ||
         heartbeatDelivery <= HEARTBEAT_DELIVERY_MAX_AGE_SECONDS,
-      summary: "External dead-man heartbeat is accepted",
+      summary: !externalHeartbeatEnabled
+        ? "External dead-man heartbeat is disabled"
+        : "External dead-man heartbeat is accepted",
       detail: boundedDetail(
-        !externalHeartbeatConfigured
+        !externalHeartbeatEnabled
+          ? "External heartbeat delivery is disabled by POSTIL_MONITOR_HEARTBEAT_ENABLED=0; internal monitoring and alerts remain active."
+          : !externalHeartbeatConfigured
           ? "No external heartbeat URL is configured."
           : `${
               Number.isFinite(heartbeatDelivery)

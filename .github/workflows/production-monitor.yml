@@ -537,7 +537,9 @@ jobs:
               echo "Private monitor collection is missing or stale"
               stale_found=1
             fi
-            if ! grep -E '^postil_monitor_heartbeat_delivery_fresh 1$' .cache/metrics.out; then
+            if grep -Eq '^postil_monitor_heartbeat_delivery_enabled 0$' .cache/metrics.out; then
+              echo "External monitor heartbeat delivery is explicitly disabled"
+            elif ! grep -E '^postil_monitor_heartbeat_delivery_fresh 1$' .cache/metrics.out; then
               echo "External monitor heartbeat delivery is missing or stale"
               stale_found=1
             fi

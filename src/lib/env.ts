@@ -462,6 +462,13 @@ const ENV_SPECS: EnvVarSpec[] = [
     optional: true,
   },
   {
+    name: "POSTIL_MONITOR_HEARTBEAT_ENABLED",
+    purpose: "External heartbeat delivery: 0 disables delivery, 1 enables it (default); set on web and monitor",
+    example: "1",
+    scope: ["web", "monitor"],
+    optional: true,
+  },
+  {
     name: "POSTIL_MONITOR_HEARTBEAT_URL",
     purpose:
       "External dead-man's-switch ping URL called after each completed monitoring pass",
@@ -669,6 +676,9 @@ export function validateEnv(processKind: ProcessKind): void {
         `${lines.join("\n")}\n` +
         `Copy .env.example to .env and fill these in. See /docs/self-hosted for details.`,
     );
+  }
+  if (processKind === "web" || processKind === "monitor") {
+    monitorHeartbeatEnabled();
   }
   if (processKind !== "web") {
     configuredWorkerHeartbeatIntervalMs();
@@ -969,6 +979,14 @@ export function configuredWorkerHeartbeatIntervalMs(): number | null {
     );
   }
   return value;
+}
+
+/** Disable only external heartbeat delivery; internal monitoring remains active. */
+export function monitorHeartbeatEnabled(): boolean {
+  const raw = process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED;
+  if (raw === undefined || raw === "1") return true;
+  if (raw === "0") return false;
+  throw new Error("POSTIL_MONITOR_HEARTBEAT_ENABLED must be 0 or 1.");
 }
 
 /** The hosted service opts in explicitly; self-hosted installs retain existing behavior. */

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 
+const originalHeartbeatEnabled = process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED;
+
 const TOKEN = "metrics-route-test-token";
 
 let queryShouldThrow = false;
@@ -81,6 +83,7 @@ const { GET } = await import("@/app/api/metrics/route");
 
 beforeEach(() => {
   process.env.METRICS_TOKEN = TOKEN;
+  delete process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED;
   queryShouldThrow = false;
   collectionShouldThrow = false;
   collectionShouldStall = false;
@@ -102,6 +105,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (originalHeartbeatEnabled === undefined) delete process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED;
+  else process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = originalHeartbeatEnabled;
   delete process.env.METRICS_TOKEN;
   delete process.env.METRICS_API_KEY;
 });
@@ -347,6 +352,7 @@ describe("/api/metrics", () => {
     expect(text).toContain("postil_private_monitor_collection_age_seconds 35");
     expect(text).toContain("postil_private_monitor_collection_fresh 1");
     expect(text).toContain("postil_monitor_heartbeat_delivery_age_seconds 30");
+    expect(text).toContain("postil_monitor_heartbeat_delivery_enabled 1");
     expect(text).toContain("postil_monitor_heartbeat_delivery_fresh 1");
     expect(text).toContain("postil_private_monitor_consecutive_failed_passes 2");
     expect(text).toContain("postil_private_monitor_running_pass_age_seconds 75");
@@ -562,4 +568,19 @@ describe("/api/metrics", () => {
     expect(text).toContain("postil_database_metrics_collection_up 0\n");
     expect(text).not.toContain("postil_database_size_bytes");
   });
+});
+
+
+test("disabled external delivery is explicit and never exported as fresh", async () => {
+  process.env.POSTIL_MONITOR_HEARTBEAT_ENABLED = "0";
+  const response = await GET(new Request("https://postil.example.test/api/metrics", {
+    headers: { authorization: `Bearer ${TOKEN}` },
+  }));
+  expect(response.status).toBe(200);
+  const text = await response.text();
+  expect(text).toContain("postil_monitor_heartbeat_delivery_enabled 0");
+  expect(text).toContain("postil_monitor_heartbeat_delivery_fresh 0");
+  expect(text).toContain("postil_monitor_heartbeat_delivery_age_seconds 30");
+  expect(text).toContain("postil_private_monitor_heartbeat_fresh 1");
+  expect(text).toContain("postil_private_monitor_collection_fresh 1");
 });
