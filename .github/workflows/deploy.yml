@@ -119,7 +119,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ORCHESTRATION_SHA: ${{ github.sha }}
-      POSTIL_MONITOR_HEARTBEAT_ENABLED: ${{ vars.POSTIL_MONITOR_HEARTBEAT_ENABLED }}
       TARGET_RELEASE_SHA: ${{ inputs.target_image != '' && inputs.rollback_target_sha || github.sha }}
       ROLLBACK_DEADLINE_EPOCH: ${{ inputs.rollback_deadline_epoch }}
       ROLLBACK_TARGET_SHA: ${{ inputs.rollback_target_sha }}
@@ -703,10 +702,6 @@ jobs:
               exit 1
             fi
           done
-          case "${POSTIL_MONITOR_HEARTBEAT_ENABLED:-1}" in
-            0|1) ;;
-            *) echo "::error::Invalid external heartbeat setting."; exit 1 ;;
-          esac
           echo "attempted=true" >> "${GITHUB_OUTPUT}"
           image_args=()
           if [[ -n "${TARGET_IMAGE:-}" ]]; then
@@ -716,7 +711,6 @@ jobs:
             --remote-only \
             "${image_args[@]}" \
             --strategy rolling \
-            --env "POSTIL_MONITOR_HEARTBEAT_ENABLED=${POSTIL_MONITOR_HEARTBEAT_ENABLED:-1}" \
             --max-concurrent 1 \
             --update-only \
             --ha=false \
@@ -837,7 +831,6 @@ jobs:
             --remote-only \
             --image "${FIRST_IMAGE}" \
             --strategy rolling \
-            --env "POSTIL_MONITOR_HEARTBEAT_ENABLED=${POSTIL_MONITOR_HEARTBEAT_ENABLED:-1}" \
             --max-concurrent 1 \
             --update-only \
             --ha=false \

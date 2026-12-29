@@ -357,7 +357,7 @@ describe("managed deployment contract", () => {
   test("first-phase web, worker and peer phase use disjoint deterministic IDs", () => {
     const first = runStep("deploy");
     expect(first.code, first.error).toBe(0);
-    expect(first.deployArgs).toContain("--env POSTIL_MONITOR_HEARTBEAT_ENABLED=1");
+    expect(first.deployArgs).not.toContain("POSTIL_MONITOR_HEARTBEAT_ENABLED");
     expect(first.deployArgs).toContain("--only-machines a0,a2");
     expect(first.deployArgs).toContain("--process-groups web,worker");
     expect(first.deployArgs).not.toContain("--only-machines a1,a4,a3");
@@ -368,19 +368,15 @@ describe("managed deployment contract", () => {
     expect(peers.deployArgs).toContain(`--image ${targetImage}`);
   });
 
-  test("both phases honor the heartbeat setting and reject invalid input before rollout", () => {
+  test("neither phase writes a heartbeat override into the machine configuration pinned for rollback", () => {
     const setting = { POSTIL_MONITOR_HEARTBEAT_ENABLED: "0" };
     const first = runStep("deploy", fleet(), fleet(), stagedSecrets, undefined, fleet(), undefined, setting);
     const peers = runStep("deploy-peers", mixedFleet(), fleet(), deployedSecrets, undefined,
       mixedFleet(), undefined, { ACCEPTED: "true", ...setting });
     for (const phase of [first, peers]) {
       expect(phase.code, phase.error).toBe(0);
-      expect(phase.deployArgs).toContain("--env POSTIL_MONITOR_HEARTBEAT_ENABLED=0");
+      expect(phase.deployArgs).not.toContain("POSTIL_MONITOR_HEARTBEAT_ENABLED");
     }
-    const invalid = runStep("deploy", fleet(), fleet(), stagedSecrets, undefined, fleet(), undefined,
-      { POSTIL_MONITOR_HEARTBEAT_ENABLED: "off" });
-    expect(invalid.code).not.toBe(0);
-    expect(invalid.deployArgs).toBe("");
   });
 
   test("generated group assignments preserve phase scope, admission and source recovery", () => {
