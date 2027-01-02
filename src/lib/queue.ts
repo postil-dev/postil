@@ -772,7 +772,6 @@ export async function enqueueReviewJobOnce(
         return null;
       }
     }
-    const identity = reviewJobIdentity(payload);
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
       `postil:review-pr:${[String(payload.githubRepoId), String(payload.prNumber)].join("\u001f")}`,
     ]);
@@ -785,9 +784,6 @@ export async function enqueueReviewJobOnce(
         String(payload.prNumber),
         payload.headSha,
       ].join("\u001f")}`,
-    ]);
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
-      `postil:active-review:${identity}`,
     ]);
     if (payload.reviewFeedback) {
       const { reviewFeedbackDigest } = await import("@/lib/review-feedback");
@@ -814,16 +810,27 @@ export async function enqueueReviewJobOnce(
         return null;
       }
     }
-    const active = await selectActiveReviewJob(client, payload);
+    // Claims and retries lock the row before the trigger takes the stable
+    // identity lock. Let the trigger take it in that same order here.
+    let active = await selectActiveReviewJob(client, payload);
     if (!active) {
+      await client.query("SAVEPOINT review_insert");
       const result = await client.query<{ id: string }>(
         `INSERT INTO jobs (kind, payload, status, run_after, max_attempts)
          VALUES (CASE WHEN $1::jsonb ? 'reviewFeedback' THEN 'review-feedback' ELSE 'review' END, $1, 'queued', now(), 3)
          RETURNING id`,
         [JSON.stringify(withoutCoalescedReviewPayload(payload))],
       );
-      await client.query("COMMIT");
-      return result.rows[0] ? Number(result.rows[0].id) : null;
+      if (result.rows[0]) {
+        await client.query("COMMIT");
+        return Number(result.rows[0].id);
+      }
+      // A retry can replace the row while SELECT FOR UPDATE waits. Its
+      // successor is invisible to that snapshot, but suppresses our insert.
+      // Release the trigger lock before following the successor.
+      await client.query("ROLLBACK TO SAVEPOINT review_insert");
+      active = await selectActiveReviewJob(client, payload);
+      if (!active) throw new Error("concurrent review successor disappeared during enqueue");
     }
 
     const preserveActivePayload = active.status === "running" || active.payload.recoveryReviewId !== undefined;
@@ -911,10 +918,6 @@ async function selectActiveReviewJob(
   return row
     ? { id: Number(row.id), status: row.status, payload: row.payload }
     : null;
-}
-
-function reviewJobIdentity(payload: ReviewJobPayload): string {
-  return [String(payload.githubRepoId), String(payload.prNumber), payload.headSha].join("\u001f");
 }
 
 function sameReviewPublicationIdentity(
@@ -1244,9 +1247,8 @@ export async function completeJob(
   job: TransitionJob,
 ): Promise<"done" | "coalesced" | "lost"> {
   return withFeedbackControl(pool, async (client) => {
-  // Enqueue takes these advisory locks before its job-row lock. The insert
-  // trigger takes the stable identity lock, so take the same order here before
-  // transitioning the row and inserting any previously admitted payload.
+  // Serialize promotion with enqueue under the PR and legacy name locks.
+  // Older writers also take the stable lock before transitioning this row.
   const candidate = await client.query<{ payload: StoredReviewJobPayload }>(
     `SELECT payload FROM jobs
       WHERE id = $1 AND status = 'running' AND locked_by = $2

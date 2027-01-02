@@ -764,6 +764,58 @@ describeDb("postgres job queue", () => {
     expect(await enqueueReviewJobOnce(pool, payload)).not.toBeNull();
   });
 
+  for (const pending of [false, true]) {
+    test(`enqueue follows a concurrent retry with ${pending ? "one" : "no"} pending edit`, async () => {
+      const initial = {
+        installationId: 1, githubRepoId: 99, repoFullName: "octo/retry",
+        prNumber: 42, headSha: "a".repeat(40), baseSha: "b".repeat(40),
+      };
+      const id = await enqueueReviewJobOnce(pool, initial);
+      const job = await claimJob(pool, "worker");
+      if (id === null || !job) throw new Error("expected a claimed review job");
+      expect(job.id).toBe(id);
+      if (pending) await enqueueReviewJobOnce(pool, { ...initial, sourceDeliveryId: "earlier" });
+
+      const worker = await pool.connect();
+      let enqueue: Promise<number | null> | undefined;
+      let committed = false;
+      try {
+        await worker.query("BEGIN");
+        await worker.query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", [id]);
+        enqueue = enqueueReviewJobOnce(pool, { ...initial, sourceDeliveryId: "latest", forceFullReview: true });
+        // Observe early rejection while waiting for the lock. Await the result below.
+        void enqueue.catch(() => undefined);
+        // Wait for enqueue to reach this row before the retry takes the trigger lock.
+        const deadline = Date.now() + 3000;
+        while (true) {
+          const blocked = await worker.query(
+            "SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+          );
+          if (blocked.rowCount) break;
+          if (Date.now() >= deadline) throw new Error("enqueue did not wait for the running job");
+          await Bun.sleep(10);
+        }
+        const result = await failJob(worker as unknown as Pool, job, "temporary failure");
+        expect(result).toBe(pending ? "coalesced" : "retried");
+        await worker.query("COMMIT");
+        committed = true;
+      } finally {
+        try {
+          if (!committed) await worker.query("ROLLBACK");
+        } finally {
+          worker.release();
+          await enqueue;
+        }
+      }
+
+      const active = await pool.query("SELECT id, attempts, payload FROM jobs WHERE status = 'queued'");
+      expect(active.rows).toHaveLength(1);
+      expect(await enqueue).toBe(Number(active.rows[0].id));
+      expect(active.rows[0].attempts).toBe(pending ? 0 : 1);
+      expect(active.rows[0].payload).toEqual({ ...initial, sourceDeliveryId: "latest", forceFullReview: true });
+    });
+  }
+
   test("rejects an invalid review repository identity before enqueue", async () => {
     await expect(
       enqueueReviewJobOnce(pool, {
